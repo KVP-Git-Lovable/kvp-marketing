@@ -29,6 +29,13 @@
       "when": 1795690447234,
       "tag": "0003_meta_connector_selected_assets",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1796121904214,
+      "tag": "0004_agentic_marketing_missing_backend_setup",
+      "breakpoints": true
     }
   ]
 }

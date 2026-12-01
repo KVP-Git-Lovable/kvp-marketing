@@ -6,7 +6,7 @@ import type { AgentCondition, AgentObjectKey } from "./types";
 // Postgres via query chaining rather than loading all rows into memory.
 
 interface TableSpec {
-  table: string;
+  table: "retailers" | "marketing_contacts" | "inst_leads";
   nameKey: string;
   baseFilter?: (q: any) => any;
 }

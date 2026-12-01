@@ -1,4 +1,5 @@
 # Architecture rules
+- Agentic Marketing application tables store user references as plain UUIDs and grant authenticated reads before enabling RLS; why: managed auth foreign keys are restricted and RLS does not grant Data API access.
 - Meta Ads Connector uses its own authorized gateway function and resumable campaign records; why: connector credentials and ads must stay separate from existing Meta OAuth and Journeys.
 - Connector campaigns are prepared paused and activated only through a separate confirmation; why: creating a draft must not authorize advertising spend.
 - Connector form drafts persist in user-scoped IndexedDB without expiration; why: uploads and preparation failures must remain retryable without losing input.
