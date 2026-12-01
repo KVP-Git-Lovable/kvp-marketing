@@ -1,9 +1,9 @@
 # Roadmap: get the remix working on its own database
 
 ## Agentic Marketing backend setup
-- [ ] Apply missing schema and verify four tables, RLS, policies and grants.
-- [ ] Deploy current agentic-marketing, journey-actions and process-journeys and verify live responses.
-- [ ] Mirror eligible Communication Center permissions exactly and verify saved rows and tab visibility.
+- [x] Apply missing schema and verify four tables, RLS, policies and grants; preserve the existing event-category constraint.
+- [x] Deploy current agentic-marketing, journey-actions and process-journeys and verify live responses without running a sweep.
+- [x] Mirror eligible Communication Center permissions exactly and verify three saved rows and tab visibility with a temporary test administrator; remove temporary access afterward.
 
 ## Meta Ads Connector
 - [x] Add connector-only subsection after Calendar with named new campaigns and website destinations.
