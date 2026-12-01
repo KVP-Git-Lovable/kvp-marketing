@@ -24,7 +24,7 @@ import { DISTRIBUTOR_FIELDS } from "@/lib/agenticMarketing/distributorFields";
 import { EVENT_LEAD_FIELDS } from "@/lib/agenticMarketing/eventLeadFields";
 import { LEAD_FIELDS } from "@/lib/agenticMarketing/leadFields";
 import {
-  DEFAULT_AGENT_SETTINGS, OBJECT_LABELS,
+  DEFAULT_AGENT_SETTINGS, OBJECT_LABELS, OBJECT_COLORS,
   type AgentCondition, type AgentFieldDef, type AgentObjectKey, type AgentSettings,
 } from "@/lib/agenticMarketing/types";
 
@@ -444,12 +444,12 @@ export default function AgenticMarketingTab() {
                       type="button"
                       aria-pressed={object === o}
                       onClick={() => selectObject(o)}
-                      className={`min-w-[140px] flex-1 rounded-lg border px-3 py-2 text-left transition-colors ${
-                        object === o ? "border-primary bg-primary/10" : "hover:border-primary/50"
+                      className={`min-w-[140px] flex-1 rounded-lg border px-3 py-2 text-left transition-colors ${OBJECT_COLORS[o]} ${
+                        object === o ? "ring-2 ring-offset-1 ring-primary border-transparent" : "border-transparent opacity-70 hover:opacity-100"
                       }`}
                     >
                       <b className="block text-sm">{OBJECT_LABELS[o]}</b>
-                      <span className="text-xs text-muted-foreground">{object === o && !countLoading ? `${num(matchingCount ?? 0)} matching` : "Select"}</span>
+                      <span className="text-xs opacity-80">{object === o && !countLoading ? `${num(matchingCount ?? 0)} matching` : "Select"}</span>
                     </button>
                   ))}
                 </CardContent>

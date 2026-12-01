@@ -26,9 +26,18 @@ export type AgentObjectKey = "retailers" | "distributors" | "event_leads" | "lea
 
 export const OBJECT_LABELS: Record<AgentObjectKey, string> = {
   retailers: "Retailers",
-  distributors: "Distributors",
-  event_leads: "Event leads",
-  leads: "Leads",
+  distributors: "Distributor",
+  event_leads: "Event",
+  leads: "Institutional",
+};
+
+// Matches Leads Management's CATEGORY_META colors exactly for distributors/event_leads/leads
+// (MarketingContactsTab.tsx) so the same audience reads as the same color in both places.
+export const OBJECT_COLORS: Record<AgentObjectKey, string> = {
+  retailers: "bg-rose-100 text-rose-700",
+  distributors: "bg-teal-100 text-teal-700",
+  event_leads: "bg-amber-100 text-amber-700",
+  leads: "bg-indigo-100 text-indigo-700",
 };
 
 export interface AgentCheck {
