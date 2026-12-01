@@ -69,6 +69,51 @@ export const VARIABLE_REGISTRY: VariableEntity[] = [
       },
     ],
   },
+  {
+    key: 'distributor',
+    label: 'Distributor',
+    categories: [
+      {
+        key: 'distributor_basic',
+        label: 'Basic Info',
+        variables: [
+          { name: 'distributor_name', label: 'Distributor Name' },
+          { name: 'distributor_phone', label: 'Distributor Phone' },
+          { name: 'distributor_state', label: 'Distributor State' },
+        ],
+      },
+    ],
+  },
+  {
+    key: 'event_lead',
+    label: 'Event Lead',
+    categories: [
+      {
+        key: 'event_lead_basic',
+        label: 'Basic Info',
+        variables: [
+          { name: 'event_lead_name', label: 'Event Lead Name' },
+          { name: 'event_lead_phone', label: 'Event Lead Phone' },
+        ],
+      },
+    ],
+  },
+  {
+    key: 'inst_lead',
+    label: 'Lead',
+    categories: [
+      {
+        key: 'inst_lead_basic',
+        label: 'Basic Info',
+        variables: [
+          { name: 'lead_name', label: 'Lead Name' },
+          { name: 'lead_company_name', label: 'Lead Company Name' },
+          { name: 'lead_phone', label: 'Lead Phone' },
+          { name: 'lead_status', label: 'Lead Status' },
+        ],
+      },
+    ],
+  },
 ];
 
 export const ALL_LEAVES: VariableLeaf[] = VARIABLE_REGISTRY.flatMap((e) =>

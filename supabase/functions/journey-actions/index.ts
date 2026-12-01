@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { adScheduleModeOf, resolveAdSchedule } from "../_shared/meta-ad-schedule.ts";
 import { adBudgetModeOf, resolveAdBudget } from "../_shared/meta-ad-budget.ts";
+import { matchingInstLeadIds } from "../_shared/agentic-marketing-lead-fields.ts";
 
 const JOURNEY_OBJECTIVES = new Set(['lead_generation', 'engagement', 'awareness', 'conversion', 're_engagement', 'event_promotion']);
 
@@ -176,6 +177,12 @@ function marketingDatabaseType(segmentType: string): 'institutional' | 'distribu
   if (segmentType === 'marketing_event') return 'event';
   return 'distributor';
 }
+
+// Leads audience path (inst_leads) — new plumbing, parallel to the retailer and
+// marketing-contact paths above. Leads enroll into their own inst_leads_journey_enrollments
+// table. filters stores { conditions } directly (no separate list-view indirection, since
+// nothing else currently needs to share a saved Leads filter).
+const INST_LEADS_SEGMENT_TYPE = 'inst_leads';
 interface MarketingFilterRow {
   field: 'name' | 'phone' | 'email' | 'website' | 'state' | 'country';
   operator: 'equals' | 'not_equals' | 'contains' | 'is_any_of' | 'is_empty' | 'is_not_empty';
@@ -271,7 +278,8 @@ serve(async (req) => {
           });
         }
         const isMarketing = MARKETING_SEGMENT_TYPES.has(journey.segment_type);
-        const enrollmentsTable = isMarketing ? 'marketing_journey_enrollments' : 'journey_enrollments';
+        const isInstLeads = journey.segment_type === INST_LEADS_SEGMENT_TYPE;
+        const enrollmentsTable = isMarketing ? 'marketing_journey_enrollments' : isInstLeads ? 'inst_leads_journey_enrollments' : 'journey_enrollments';
         const { count: enrolledCount } = await supabase
           .from(enrollmentsTable).select('id', { count: 'exact', head: true }).eq('journey_id', journeyId);
         const { count: completedCount } = await supabase
@@ -279,6 +287,8 @@ serve(async (req) => {
         const { data: schedule } = await supabase.from('journey_schedules').select('*').eq('journey_id', journeyId).maybeSingle();
         const { data: excludedRows } = isMarketing
           ? await supabase.from('marketing_journey_excluded_contacts').select('id, contact_id, reason, excluded_at, marketing_contacts(name, phone)').eq('journey_id', journeyId)
+          : isInstLeads
+          ? await supabase.from('inst_leads_journey_excluded_contacts').select('id, lead_id, reason, excluded_at, inst_leads(lead_name, phone)').eq('journey_id', journeyId)
           : await supabase.from('journey_excluded_contacts').select('id, retailer_id, reason, excluded_at, retailers(name, phone)').eq('journey_id', journeyId);
         const { data: costSettings } = await supabase.from('journey_cost_settings').select('*').eq('journey_id', journeyId).maybeSingle();
         const { count: sentCount } = await supabase
@@ -300,7 +310,7 @@ serve(async (req) => {
         });
       }
       const withCounts = await Promise.all((journeys || []).map(async (j: any) => {
-        const enrollmentsTable = MARKETING_SEGMENT_TYPES.has(j.segment_type) ? 'marketing_journey_enrollments' : 'journey_enrollments';
+        const enrollmentsTable = MARKETING_SEGMENT_TYPES.has(j.segment_type) ? 'marketing_journey_enrollments' : j.segment_type === INST_LEADS_SEGMENT_TYPE ? 'inst_leads_journey_enrollments' : 'journey_enrollments';
         const { count } = await supabase.from(enrollmentsTable).select('id', { count: 'exact', head: true }).eq('journey_id', j.id);
         const { journey_schedules, ...rest } = j;
         const schedule_type = Array.isArray(journey_schedules) ? journey_schedules[0]?.schedule_type ?? null : journey_schedules?.schedule_type ?? null;
@@ -351,6 +361,7 @@ serve(async (req) => {
         }
         const canvas_data = hasGraph ? { nodes, edges: edges || [] } : { steps };
         const isMarketing = MARKETING_SEGMENT_TYPES.has(segment_type);
+        const isInstLeads = segment_type === INST_LEADS_SEGMENT_TYPE;
         const campaign = parseCampaignFields(body, true);
         if (campaign.error) {
           return new Response(JSON.stringify({ error: campaign.error }), {
@@ -360,8 +371,8 @@ serve(async (req) => {
         const { data, error } = await supabase.from('journeys').insert({
           ...campaign.fields,
           name,
-          segment_type: isMarketing ? segment_type : 'retailers',
-          filters: isMarketing ? { list_view_id } : (hasGraph ? entryAudienceFilter(nodes) : (filters || {})),
+          segment_type: isMarketing || isInstLeads ? segment_type : 'retailers',
+          filters: isMarketing ? { list_view_id } : isInstLeads ? { conditions: filters?.conditions || [] } : (hasGraph ? entryAudienceFilter(nodes) : (filters || {})),
           canvas_data,
           status: 'draft',
           created_by: user.id,
@@ -388,6 +399,7 @@ serve(async (req) => {
           effectiveSegmentType = existingJourney?.segment_type;
         }
         const isMarketing = MARKETING_SEGMENT_TYPES.has(effectiveSegmentType);
+        const isInstLeads = effectiveSegmentType === INST_LEADS_SEGMENT_TYPE;
         const campaign = parseCampaignFields(body, false);
         if (campaign.error) {
           return new Response(JSON.stringify({ error: campaign.error }), {
@@ -396,9 +408,13 @@ serve(async (req) => {
         }
         const updates: Record<string, unknown> = { ...campaign.fields };
         if (name !== undefined) updates.name = name;
-        if (segment_type !== undefined) updates.segment_type = isMarketing ? segment_type : 'retailers';
+        if (segment_type !== undefined) updates.segment_type = isMarketing || isInstLeads ? segment_type : 'retailers';
         if (isMarketing) {
           if (list_view_id !== undefined) updates.filters = { list_view_id };
+          if (nodes !== undefined) updates.canvas_data = { nodes, edges: edges || [] };
+          else if (steps !== undefined) updates.canvas_data = { steps };
+        } else if (isInstLeads) {
+          if (filters?.conditions !== undefined) updates.filters = { conditions: filters.conditions };
           if (nodes !== undefined) updates.canvas_data = { nodes, edges: edges || [] };
           else if (steps !== undefined) updates.canvas_data = { steps };
         } else if (nodes !== undefined) {
@@ -427,6 +443,10 @@ serve(async (req) => {
           const ids = await matchingMarketingContactIds(supabase, databaseType, lvFilters);
           return new Response(JSON.stringify({ count: ids.length }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
         }
+        if (segment_type === INST_LEADS_SEGMENT_TYPE) {
+          const ids = await matchingInstLeadIds(supabase, filters?.conditions || []);
+          return new Response(JSON.stringify({ count: ids.length }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        }
         const ids = await matchingRetailerIds(supabase, filters || {});
         return new Response(JSON.stringify({ count: ids.length }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
       }
@@ -445,9 +465,10 @@ serve(async (req) => {
           });
         }
         const isMarketingJourney = MARKETING_SEGMENT_TYPES.has(journey.segment_type);
-        const enrollmentsTable = isMarketingJourney ? 'marketing_journey_enrollments' : 'journey_enrollments';
-        const excludedTable = isMarketingJourney ? 'marketing_journey_excluded_contacts' : 'journey_excluded_contacts';
-        const audienceKey = isMarketingJourney ? 'contact_id' : 'retailer_id';
+        const isInstLeadsJourney = journey.segment_type === INST_LEADS_SEGMENT_TYPE;
+        const enrollmentsTable = isMarketingJourney ? 'marketing_journey_enrollments' : isInstLeadsJourney ? 'inst_leads_journey_enrollments' : 'journey_enrollments';
+        const excludedTable = isMarketingJourney ? 'marketing_journey_excluded_contacts' : isInstLeadsJourney ? 'inst_leads_journey_excluded_contacts' : 'journey_excluded_contacts';
+        const audienceKey = isMarketingJourney ? 'contact_id' : isInstLeadsJourney ? 'lead_id' : 'retailer_id';
 
         // Campaign window. A campaign whose end date has passed can't be published
         // (it would be completed on the very next sweep); a future start date parks
@@ -527,6 +548,8 @@ serve(async (req) => {
           }
           const { databaseType, filters: lvFilters } = await resolveMarketingListView(supabase, listViewId);
           candidateIds = await matchingMarketingContactIds(supabase, databaseType, lvFilters);
+        } else if (isInstLeadsJourney) {
+          candidateIds = await matchingInstLeadIds(supabase, journey.filters?.conditions || []);
         } else {
           candidateIds = await matchingRetailerIds(supabase, journey.filters || {});
         }
@@ -645,7 +668,7 @@ serve(async (req) => {
             status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
           });
         }
-        const table = MARKETING_SEGMENT_TYPES.has(j.segment_type) ? 'marketing_journey_enrollments' : 'journey_enrollments';
+        const table = MARKETING_SEGMENT_TYPES.has(j.segment_type) ? 'marketing_journey_enrollments' : j.segment_type === INST_LEADS_SEGMENT_TYPE ? 'inst_leads_journey_enrollments' : 'journey_enrollments';
         // Drop the audience snapshot taken at scheduling time; publishing again re-resolves it.
         await supabase.from(table).delete().eq('journey_id', journey_id).neq('status', 'completed');
         const { error } = await supabase.from('journeys').update({ status: 'draft' }).eq('id', journey_id).eq('status', 'scheduled');
@@ -835,11 +858,23 @@ serve(async (req) => {
       }
 
       if (action === 'exclude') {
-        const { journey_id, retailer_id, contact_id, reason } = body;
-        if (!journey_id || (!retailer_id && !contact_id)) {
-          return new Response(JSON.stringify({ error: 'journey_id and retailer_id or contact_id are required' }), {
+        const { journey_id, retailer_id, contact_id, lead_id, reason } = body;
+        if (!journey_id || (!retailer_id && !contact_id && !lead_id)) {
+          return new Response(JSON.stringify({ error: 'journey_id and retailer_id, contact_id or lead_id are required' }), {
             status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
           });
+        }
+        if (lead_id) {
+          const { error } = await supabase.from('inst_leads_journey_excluded_contacts')
+            .upsert({ journey_id, lead_id, reason: reason || null }, { onConflict: 'journey_id,lead_id' });
+          if (error) {
+            return new Response(JSON.stringify({ error: error.message }), {
+              status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            });
+          }
+          await supabase.from('inst_leads_journey_enrollments').update({ status: 'excluded' })
+            .eq('journey_id', journey_id).eq('lead_id', lead_id).neq('status', 'completed');
+          return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
         }
         if (contact_id) {
           const { error } = await supabase.from('marketing_journey_excluded_contacts')
@@ -885,7 +920,17 @@ serve(async (req) => {
       }
 
       if (action === 'unexclude') {
-        const { journey_id, retailer_id, contact_id } = body;
+        const { journey_id, retailer_id, contact_id, lead_id } = body;
+        if (lead_id) {
+          const { error } = await supabase.from('inst_leads_journey_excluded_contacts').delete()
+            .eq('journey_id', journey_id).eq('lead_id', lead_id);
+          if (error) {
+            return new Response(JSON.stringify({ error: error.message }), {
+              status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        }
         if (contact_id) {
           const { error } = await supabase.from('marketing_journey_excluded_contacts').delete()
             .eq('journey_id', journey_id).eq('contact_id', contact_id);

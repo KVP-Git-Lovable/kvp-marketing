@@ -2,6 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { decryptToken } from "../_shared/meta-crypto.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
+import { matchingInstLeadIds } from "../_shared/agentic-marketing-lead-fields.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -64,6 +65,9 @@ serve(async (req) => {
     // query builder, since marketing contacts enroll into their own
     // marketing_journey_enrollments table.
     const MARKETING_SEGMENT_TYPES = new Set(['marketing_institutional', 'marketing_distributor', 'marketing_event']);
+    // Leads audience path (inst_leads) — new plumbing, parallel to the marketing-contact
+    // path above. Leads enroll into their own inst_leads_journey_enrollments table.
+    const INST_LEADS_SEGMENT_TYPE = 'inst_leads';
     interface MarketingFilterRow {
       field: 'name' | 'phone' | 'email' | 'website' | 'state' | 'country';
       operator: 'equals' | 'not_equals' | 'contains' | 'is_any_of' | 'is_empty' | 'is_not_empty';
@@ -138,9 +142,10 @@ serve(async (req) => {
       if (journey.end_date && new Date(journey.end_date).getTime() <= Date.now()) continue;
 
       const isMarketingJourney = MARKETING_SEGMENT_TYPES.has(journey.segment_type);
-      const enrollmentsTable = isMarketingJourney ? 'marketing_journey_enrollments' : 'journey_enrollments';
-      const excludedTable = isMarketingJourney ? 'marketing_journey_excluded_contacts' : 'journey_excluded_contacts';
-      const audienceKey = isMarketingJourney ? 'contact_id' : 'retailer_id';
+      const isInstLeadsJourney = journey.segment_type === INST_LEADS_SEGMENT_TYPE;
+      const enrollmentsTable = isMarketingJourney ? 'marketing_journey_enrollments' : isInstLeadsJourney ? 'inst_leads_journey_enrollments' : 'journey_enrollments';
+      const excludedTable = isMarketingJourney ? 'marketing_journey_excluded_contacts' : isInstLeadsJourney ? 'inst_leads_journey_excluded_contacts' : 'journey_excluded_contacts';
+      const audienceKey = isMarketingJourney ? 'contact_id' : isInstLeadsJourney ? 'lead_id' : 'retailer_id';
 
       const excludedRes = await supabase.from(excludedTable).select(audienceKey).eq('journey_id', journey.id);
       const excludedIds = new Set((excludedRes.data || []).map((e: any) => e[audienceKey]));
@@ -151,6 +156,9 @@ serve(async (req) => {
       if (isMarketingJourney) {
         const listViewId = journey.filters?.list_view_id;
         const candidates = listViewId ? await matchingMarketingContactIds(listViewId) : [];
+        toEnroll = candidates.filter((id: string) => !excludedIds.has(id));
+      } else if (isInstLeadsJourney) {
+        const candidates = await matchingInstLeadIds(supabase, journey.filters?.conditions || []);
         toEnroll = candidates.filter((id: string) => !excludedIds.has(id));
       } else {
         let query = supabase.from('retailers').select('id').not('phone', 'is', null);
@@ -222,6 +230,17 @@ serve(async (req) => {
       .limit(200);
 
     if (dueMarketingErr) throw dueMarketingErr;
+
+    const { data: dueLeads, error: dueLeadsErr } = await supabase
+      .from('inst_leads_journey_enrollments')
+      .select('*, journeys!inner(id, canvas_data, status, deleted_at)')
+      .eq('status', 'active')
+      .eq('journeys.status', 'active')
+      .is('journeys.deleted_at', null)
+      .lte('next_fire_at', new Date().toISOString())
+      .limit(200);
+
+    if (dueLeadsErr) throw dueLeadsErr;
 
     let processed = 0;
     let failed = 0;
@@ -462,6 +481,62 @@ serve(async (req) => {
         score: (Number(existing?.score) || 0) + delta,
         last_event_at: new Date().toISOString(),
       }, { onConflict: 'contact_id' });
+    };
+
+    // Leads twin of sendWhatsAppTemplate/sendWhatsAppTemplateToContact — identical Twilio-send
+    // logic, resolving an inst_leads phone instead. No engagement-score bump: inst_leads has
+    // no engagement-score table (that's a Retailers/marketing_contacts-specific feature).
+    const sendWhatsAppTemplateToLead = async (
+      templateId: string | undefined, leadId: string, variables?: Record<string, string>
+    ) => {
+      let sendStatus: 'sent' | 'failed' = 'failed';
+      let providerMessageId: string | null = null;
+      let errorMessage: string | null = null;
+      let permanent = false;
+      let rateLimited = false;
+      try {
+        const { data: lead } = await supabase.from('inst_leads').select('id, phone').eq('id', leadId).single();
+        const { data: template } = templateId
+          ? await supabase.from('whatsapp_templates').select('twilio_content_sid').eq('id', templateId).single()
+          : { data: null };
+        if (!lead?.phone) {
+          errorMessage = 'Lead has no phone number';
+        } else if (!template?.twilio_content_sid) {
+          errorMessage = 'Template not approved/submitted';
+        } else if (!accountSid || !authToken) {
+          errorMessage = 'Twilio credentials not configured';
+        } else {
+          const toNumber = lead.phone.startsWith('+') ? lead.phone : `+91${lead.phone.replace(/\D/g, '')}`;
+          const params: Record<string, string> = {
+            To: `whatsapp:${toNumber}`,
+            From: `whatsapp:${fromNumber}`,
+            ContentSid: template.twilio_content_sid,
+            StatusCallback: `${supabaseUrl}/functions/v1/whatsapp-journey-status`,
+          };
+          if (variables && Object.keys(variables).length > 0) params.ContentVariables = JSON.stringify(variables);
+          const resp = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${btoa(`${accountSid}:${authToken}`)}`,
+              'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: new URLSearchParams(params),
+          });
+          const result = await resp.json();
+          if (resp.ok) {
+            sendStatus = 'sent';
+            providerMessageId = result.sid || null;
+          } else {
+            errorMessage = result?.message || `Twilio error ${resp.status}`;
+            const code = Number(result?.code);
+            permanent = PERMANENT_ERROR_CODES.has(code);
+            rateLimited = RATE_LIMIT_CODES.has(code) || resp.status === 429;
+          }
+        }
+      } catch (e) {
+        errorMessage = e instanceof Error ? e.message : String(e);
+      }
+      return { sendStatus, providerMessageId, errorMessage, permanent, rateLimited };
     };
 
     for (const enrollment of due || []) {
@@ -928,7 +1003,136 @@ serve(async (req) => {
       }
     }
 
-    return new Response(JSON.stringify({ swept: (due || []).length + (dueMarketing || []).length, sent: processed, failed, schedules_fired: schedulesFired, campaigns_started: campaignsStarted, campaigns_completed: campaignsCompleted }), {
+    // Leads sweep — parallel to the marketing-contact loop above, over
+    // inst_leads_journey_enrollments/inst_leads instead. message_response nodes are
+    // not handled here yet (deferred, not required for v1); a Leads journey using one
+    // would just complete at that node rather than branching yes/no.
+    for (const enrollment of dueLeads || []) {
+      const canvasData = enrollment.journeys?.canvas_data || {};
+      const nodes: Array<{ id: string; type: string; data?: any }> = canvasData.nodes;
+      if (!Array.isArray(nodes) || nodes.length === 0) continue;
+
+      const edges: Array<{ source: string; target: string; sourceHandle?: string | null }> = canvasData.edges || [];
+      const current = nodes.find((n) => n.id === enrollment.current_node_id);
+
+      if (!current) {
+        await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
+        continue;
+      }
+
+      if (current.type === 'message') {
+        const { data: alreadySent } = await supabase
+          .from('journey_message_log').select('id').eq('enrollment_id', enrollment.id).eq('node_id', current.id).eq('status', 'sent').maybeSingle();
+
+        if (alreadySent) {
+          const nextId = findNextNodeId(current.id, edges);
+          if (nextId) {
+            await supabase.from('inst_leads_journey_enrollments').update({
+              current_node_id: nextId, next_fire_at: nextFireAtForNode(nextId, nodes), retry_count: 0,
+            }).eq('id', enrollment.id);
+          } else {
+            await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
+          }
+          continue;
+        }
+
+        const { sendStatus, providerMessageId, errorMessage, permanent, rateLimited } =
+          await sendWhatsAppTemplateToLead(current.data?.template_id, enrollment.lead_id, current.data?.variables);
+
+        const { data: logRow } = await supabase.from('journey_message_log').insert({
+          journey_id: enrollment.journey_id,
+          enrollment_id: enrollment.id,
+          lead_id: enrollment.lead_id,
+          node_id: current.id,
+          channel: 'whatsapp',
+          status: sendStatus,
+          provider_message_id: providerMessageId,
+          error_message: errorMessage,
+        }).select().single();
+
+        await supabase.from('journey_message_events').insert({ journey_message_log_id: logRow?.id ?? null, event_type: sendStatus });
+
+        if (sendStatus === 'sent') {
+          processed++;
+        } else {
+          failed++;
+          if (permanent) {
+            await supabase.from('inst_leads_journey_excluded_contacts').upsert(
+              { journey_id: enrollment.journey_id, lead_id: enrollment.lead_id, reason: `Permanent delivery failure: ${errorMessage}` },
+              { onConflict: 'journey_id,lead_id' }
+            );
+            await supabase.from('inst_leads_journey_enrollments').update({ status: 'excluded' }).eq('id', enrollment.id);
+            continue;
+          }
+          if (rateLimited && (enrollment.retry_count || 0) < 5) {
+            await supabase.from('inst_leads_journey_enrollments').update({
+              retry_count: (enrollment.retry_count || 0) + 1,
+              next_fire_at: new Date(Date.now() + 5 * 60000).toISOString(),
+            }).eq('id', enrollment.id);
+            continue;
+          }
+        }
+
+        const nextId = findNextNodeId(current.id, edges);
+        if (nextId) {
+          await supabase.from('inst_leads_journey_enrollments').update({
+            current_node_id: nextId, next_fire_at: nextFireAtForNode(nextId, nodes), retry_count: 0,
+          }).eq('id', enrollment.id);
+        } else {
+          await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
+        }
+      } else if (current.type === 'meta_ad') {
+        const { data: alreadyPushed } = await supabase
+          .from('journey_message_log').select('id').eq('enrollment_id', enrollment.id).eq('node_id', current.id).eq('status', 'sent').maybeSingle();
+
+        if (!alreadyPushed) {
+          const { data: lead } = await supabase.from('inst_leads').select('phone, email').eq('id', enrollment.lead_id).maybeSingle();
+          const { sendStatus, errorMessage } = await pushContactToMetaAudience(enrollment.journey_id, current.id, lead?.phone, lead?.email);
+          await supabase.from('journey_message_log').insert({
+            journey_id: enrollment.journey_id, enrollment_id: enrollment.id, lead_id: enrollment.lead_id,
+            node_id: current.id, channel: 'meta_ad', status: sendStatus, error_message: errorMessage,
+          });
+          if (sendStatus === 'sent') processed++; else failed++;
+        }
+
+        const nextId = findNextNodeId(current.id, edges);
+        if (nextId) {
+          await supabase.from('inst_leads_journey_enrollments').update({
+            current_node_id: nextId, next_fire_at: nextFireAtForNode(nextId, nodes), retry_count: 0,
+          }).eq('id', enrollment.id);
+        } else {
+          await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
+        }
+      } else if (current.type === 'delay') {
+        const nextId = findNextNodeId(current.id, edges);
+        if (nextId) {
+          await supabase.from('inst_leads_journey_enrollments').update({
+            current_node_id: nextId,
+            next_fire_at: nextFireAtForNode(nextId, nodes),
+          }).eq('id', enrollment.id);
+        } else {
+          await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
+        }
+      } else if (current.type === 'decision') {
+        const { data: lastLog } = await supabase
+          .from('journey_message_log').select('status').eq('enrollment_id', enrollment.id)
+          .order('created_at', { ascending: false }).limit(1).maybeSingle();
+        const handle = lastLog?.status === 'sent' ? 'yes' : 'no';
+        const nextId = findNextNodeId(current.id, edges, handle);
+        if (nextId) {
+          await supabase.from('inst_leads_journey_enrollments').update({
+            current_node_id: nextId,
+            next_fire_at: nextFireAtForNode(nextId, nodes),
+          }).eq('id', enrollment.id);
+        } else {
+          await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
+        }
+      } else {
+        await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
+      }
+    }
+
+    return new Response(JSON.stringify({ swept: (due || []).length + (dueMarketing || []).length + (dueLeads || []).length, sent: processed, failed, schedules_fired: schedulesFired, campaigns_started: campaignsStarted, campaigns_completed: campaignsCompleted }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   } catch (error) {

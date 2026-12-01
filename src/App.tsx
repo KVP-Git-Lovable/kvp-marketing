@@ -143,6 +143,7 @@ import EmployeeDirectoryPage from "./pages/employees/EmployeeDirectoryPage";
 import InfluencersPage from "./pages/influencers/InfluencersPage";
 import InfluencerDetailPage from "./pages/influencers/InfluencerDetailPage";
 import CommunicationCenter from "./pages/CommunicationCenter";
+import AgenticMarketingPlanReview from "./pages/AgenticMarketingPlanReview";
 import InfluencerPortalLogin from "./pages/influencer-portal/InfluencerPortalLogin";
 import InfluencerPortalHome from "./pages/influencer-portal/InfluencerPortalHome";
 import EmployeePortalLogin from "./pages/employee-portal/EmployeePortalLogin";
@@ -541,6 +542,7 @@ const AppContent = () => {
         <Route path="/influencers" element={<ProtectedRoute><InfluencersPage /></ProtectedRoute>} />
         <Route path="/influencers/:id" element={<ProtectedRoute><InfluencerDetailPage /></ProtectedRoute>} />
         <Route path="/communication-center" element={<ProtectedRoute><CommunicationCenter /></ProtectedRoute>} />
+        <Route path="/agentic-marketing-plan" element={<ProtectedRoute><AgenticMarketingPlanReview /></ProtectedRoute>} />
         <Route path="/influencer-portal/login" element={<InfluencerPortalLogin />} />
         <Route path="/influencer-portal" element={<InfluencerPortalHome />} />
         <Route path="/employee-portal/login" element={<EmployeePortalLogin />} />

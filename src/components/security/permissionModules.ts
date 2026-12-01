@@ -693,6 +693,15 @@ export const PERMISSION_MODULES: PermissionModule[] = [
           { name: 'comm_meta_connector_campaigns', label: 'Connector Campaigns (Create / Activate)' },
         ]
       },
+      {
+        name: 'comm_agentic_marketing',
+        label: 'Agentic Marketing',
+        subFeatures: [
+          { name: 'comm_agentic_marketing_view', label: 'View Agentic Marketing Tab' },
+          { name: 'comm_agentic_marketing_create', label: 'Plan & Approve Campaigns' },
+          { name: 'comm_agentic_marketing_settings', label: 'Edit Guardrails' },
+        ]
+      },
     ]
   },
 ];
