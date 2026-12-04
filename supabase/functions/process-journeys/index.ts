@@ -7,6 +7,8 @@ import {
   EARLY_EXIT_CONDITIONS, claimEnrollment, entryBranches, isHandExclusion, lastPathStatus, listViewMemberContactIds,
   readAll, sidePushCandidates, statusConditionMatches,
 } from "../_shared/journey-engine.ts";
+import { resolveLeadPageToken, syncLeadsForAd } from "../_shared/meta-leads-sync.ts";
+import { explainLeadError, leadSubmissionMatches } from "../_shared/meta-lead-fields.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -271,6 +273,7 @@ serve(async (req) => {
       nodeId: string, nodeData: any,
       nodes: Array<{ id: string; type: string; data?: any }>,
       edges: Array<{ source: string; target: string }>,
+      nodeType = 'message',
     ): string | null => {
       const saved = nodeData?.target_node_id;
       if (saved && nodes.some((n) => n.id === saved)) return saved;
@@ -282,7 +285,7 @@ serve(async (req) => {
           if (visited.has(edge.source)) continue;
           visited.add(edge.source);
           const node = nodes.find((n) => n.id === edge.source);
-          if (node?.type === 'message') return node.id;
+          if (node?.type === nodeType) return node.id;
           queue.push(edge.source);
         }
       }
@@ -418,6 +421,90 @@ serve(async (req) => {
       } catch (e) {
         return { sendStatus: 'failed', errorMessage: e instanceof Error ? e.message : String(e) };
       }
+    };
+
+    // "Ad Response" step: did this contact answer the lead form on the ads behind an upstream Meta Ad step?
+    const leadAdCache = new Map<string, { adIds: string[]; error: string | null }>();
+    const readLeadAds = async (adSetRowId: string): Promise<{ adIds: string[]; error: string | null }> => {
+      const cached = leadAdCache.get(adSetRowId);
+      if (cached) return cached;
+      const result: { adIds: string[]; error: string | null } = { adIds: [], error: null };
+      try {
+        const { data: adSet } = await supabase.from('meta_ad_sets').select('id, campaign_id, page_id').eq('id', adSetRowId).maybeSingle();
+        const { data: ads } = await supabase.from('meta_ads').select('id, meta_ad_id, creative').eq('ad_set_id', adSetRowId);
+        const leadAds = (ads || []).filter((a: any) => a.creative?.lead_form_id && a.meta_ad_id);
+        result.adIds = leadAds.map((a: any) => a.id);
+        if (!adSet || leadAds.length === 0) throw new Error('No ad with a lead form was found on this ad set. Run Import on the Meta Campaigns tab.');
+        const { data: campaign } = await supabase.from('meta_campaigns').select('ad_account_id').eq('id', adSet.campaign_id).maybeSingle();
+        const { data: account } = campaign
+          ? await supabase.from('meta_ad_accounts').select('connection_id').eq('id', campaign.ad_account_id).maybeSingle()
+          : { data: null };
+        const encKey = Deno.env.get('META_TOKEN_ENC_KEY');
+        const accountToken = account?.connection_id ? await getMetaAccessToken(account.connection_id) : null;
+        if (!accountToken || !encKey || !adSet.page_id) throw new Error('The Meta connection or Facebook Page for this ad set is unavailable.');
+        const pageToken = await resolveLeadPageToken(supabase, encKey, accountToken, adSet.page_id);
+        for (const ad of leadAds) {
+          await syncLeadsForAd(supabase, pageToken, { id: ad.id, meta_ad_id: ad.meta_ad_id, lead_form_id: String(ad.creative.lead_form_id) });
+        }
+      } catch (e) {
+        result.error = explainLeadError(e instanceof Error ? e.message : String(e));
+      }
+      leadAdCache.set(adSetRowId, result);
+      return result;
+    };
+    const processAdResponse = async (
+      enrollment: any, current: { id: string; data?: any }, nodes: Array<{ id: string; type: string; data?: any }>,
+      edges: Array<{ source: string; target: string; sourceHandle?: string | null }>,
+      table: string, personTable: string, key: string,
+    ): Promise<void> => {
+      const move = (fields: Record<string, unknown>) => supabase.from(table).update(fields).eq('id', enrollment.id);
+      const targetNodeId = resolveResponseTarget(current.id, current.data, nodes, edges, 'meta_ad');
+      const adSetRowId: string | undefined = nodes.find((n) => n.id === targetNodeId)?.data?.ad_set_row_id;
+      const condition: string = current.data?.condition || 'submitted_lead';
+      const earlyExit = !!current.data?.early_exit && condition === 'submitted_lead';
+      const waitValue = Number(current.data?.wait_value || 0);
+      const waitUnit: string = current.data?.wait_unit || 'hours';
+      const waitMs = waitUnit === 'minutes' ? waitValue * 60_000 : waitUnit === 'days' ? waitValue * 86_400_000 : waitValue * 3_600_000;
+
+      const { data: targetLog } = targetNodeId
+        ? await supabase.from('journey_message_log').select('created_at').eq('enrollment_id', enrollment.id).eq('node_id', targetNodeId)
+            .order('created_at', { ascending: false }).limit(1).maybeSingle()
+        : { data: null };
+      // The wait runs from the push to the ad audience; without one (pushing switched off) from joining.
+      const sinceIso: string = targetLog?.created_at || enrollment.enrolled_at;
+      const dueAtMs = new Date(sinceIso).getTime() + waitMs;
+      const due = Date.now() >= dueAtMs;
+      if (!due && !earlyExit) { await move({ next_fire_at: new Date(dueAtMs).toISOString() }); return; }
+
+      const lookup = adSetRowId
+        ? await readLeadAds(adSetRowId)
+        : { adIds: [] as string[], error: 'Choose a Meta Ad step with an ad set for the Ad Response step.' };
+      let submitted = false;
+      if (lookup.adIds.length > 0) {
+        const { data: person } = await supabase.from(personTable).select('phone, email').eq('id', enrollment[key]).maybeSingle();
+        const submissions = await readAll<any>((from, to) => supabase.from('meta_lead_submissions')
+          .select('id, field_data').in('ad_id', lookup.adIds).gte('created_time', sinceIso).order('id').range(from, to));
+        submitted = submissions.some((s) => leadSubmissionMatches(s.field_data, person?.phone, person?.email));
+      }
+      // A response that was found counts. "No response" is only believed after Meta was actually read.
+      if (!submitted && lookup.error) {
+        if (targetNodeId) {
+          await supabase.from('journey_meta_ad_links').update({ last_error: lookup.error, updated_at: new Date().toISOString() })
+            .eq('journey_id', enrollment.journey_id).eq('node_id', targetNodeId);
+        }
+        console.error(`ad response ${current.id}: ${lookup.error}`);
+        await move({ next_fire_at: new Date(Date.now() + 3_600_000).toISOString() });
+        return;
+      }
+      const matched = condition === 'submitted_lead' ? submitted : !submitted;
+      if (!due && !(earlyExit && matched)) { await move({ next_fire_at: enrollment.next_fire_at }); return; }
+
+      await supabase.from('journey_message_log').insert({
+        journey_id: enrollment.journey_id, enrollment_id: enrollment.id, [key]: enrollment[key],
+        node_id: current.id, channel: 'ad_response', status: submitted ? 'submitted' : 'not_submitted',
+      });
+      const nextId = findNextNodeId(current.id, edges, matched ? 'yes' : 'no');
+      await move(nextId ? { current_node_id: nextId, next_fire_at: nextFireAtForNode(nextId, nodes) } : { status: 'completed' });
     };
 
     // Marketing-contact twins of sendWhatsAppTemplate / bumpEngagementScore —
@@ -743,6 +830,8 @@ serve(async (req) => {
           } else {
             await supabase.from('journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
           }
+        } else if (current.type === 'ad_response') {
+          await processAdResponse(enrollment, current, nodes, edges, 'journey_enrollments', 'retailers', 'retailer_id');
         } else {
           // entry / exit / unrecognized reached as "current" — dead end safety net.
           await supabase.from('journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
@@ -988,6 +1077,8 @@ serve(async (req) => {
         } else {
           await supabase.from('marketing_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
         }
+      } else if (current.type === 'ad_response') {
+        await processAdResponse(enrollment, current, nodes, edges, 'marketing_journey_enrollments', 'marketing_contacts', 'contact_id');
       } else {
         await supabase.from('marketing_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
       }
@@ -1118,6 +1209,8 @@ serve(async (req) => {
         } else {
           await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
         }
+      } else if (current.type === 'ad_response') {
+        await processAdResponse(enrollment, current, nodes, edges, 'inst_leads_journey_enrollments', 'inst_leads', 'lead_id');
       } else {
         await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
       }

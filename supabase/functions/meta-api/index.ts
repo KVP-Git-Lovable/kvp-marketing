@@ -6,11 +6,13 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Expose-Headers': 'x-meta-api-build',
-  'X-Meta-Api-Build': 'adset-budget-2026-11-17',
+  'X-Meta-Api-Build': 'lead-port-2026-12-04',
 };
 
 import { resolveAdSetPromotion, isInstantFormGoal } from '../_shared/metaAdSetGoals.ts';
 import { validateLeadForm, buildLeadFormPayload, buildLeadStorySpec, type LeadFormInput } from '../_shared/meta-leadforms.ts';
+import { syncLeadsForAd } from '../_shared/meta-leads-sync.ts';
+import { explainLeadError, leadFormIdOf } from '../_shared/meta-lead-fields.ts';
 
 const GRAPH = 'https://graph.facebook.com/v19.0';
 
@@ -589,7 +591,13 @@ serve(async (req) => {
         created_by: user.id,
       }).select().single();
       if (error) return json({ error: `Audience is live on Meta (id ${audienceId}) but saving it here failed: ${error.message}` }, 500);
-      return json({ success: true, audience: saved }, 201);
+      // Saved separately, so a missing column (database script not run yet) cannot lose the audience.
+      let listViewWarning: string | null = null;
+      if (body.source_list_view_id) {
+        const { error: linkError } = await supabase.from('meta_custom_audiences').update({ source_list_view_id: body.source_list_view_id }).eq('id', saved.id);
+        if (linkError) listViewWarning = `The audience was created, but linking the List View failed: ${linkError.message}`;
+      }
+      return json({ success: true, audience: saved, list_view_warning: listViewWarning }, 201);
     }
 
     if (action === 'refresh_custom_audience') {
@@ -631,6 +639,17 @@ serve(async (req) => {
       }
       await supabase.from('meta_custom_audiences').delete().eq('id', audience.id);
       return json({ success: true });
+    }
+
+    // Records which List View an audience was built from. Meta never returns an audience's members, so
+    // this link is what the Campaigns card on View Lead uses.
+    if (action === 'update_custom_audience_source_list_view') {
+      const { audience_row_id, list_view_id } = body;
+      if (!audience_row_id) return json({ error: 'audience_row_id is required' }, 400);
+      const { data, error } = await supabase.from('meta_custom_audiences')
+        .update({ source_list_view_id: list_view_id || null }).eq('id', audience_row_id).select().single();
+      if (error) return json({ error: error.message }, 500);
+      return json({ success: true, audience: data });
     }
 
     // Creates (idempotently) the Custom Audience a Journey Builder "Meta Ad" node feeds —
@@ -687,6 +706,13 @@ serve(async (req) => {
         created_by: user.id,
       }).select().single();
       if (audErr) return json({ error: `Audience is live on Meta (id ${audienceId}) but saving it here failed: ${audErr.message}` }, 500);
+
+      // Link the audience to the journey's own List View for the Campaigns card on View Lead (best effort).
+      const { data: journeyRow } = await supabase.from('journeys').select('filters').eq('id', journey_id).maybeSingle();
+      const journeyListViewId = (journeyRow?.filters as { list_view_id?: string } | null)?.list_view_id;
+      if (journeyListViewId) {
+        await supabase.from('meta_custom_audiences').update({ source_list_view_id: journeyListViewId }).eq('id', audienceRow.id);
+      }
 
       try {
         await linkCustomAudienceToAdSet(supabase, accessToken, ad_set_row_id, audienceRow.id);
@@ -811,6 +837,10 @@ serve(async (req) => {
             for (const ma of adsResp.data || []) {
               const creative = ma.creative || {};
               const linkData = creative.object_story_spec?.link_data || {};
+              const { data: existingAd } = await supabase.from('meta_ads').select('id, creative, creative_type').eq('meta_ad_id', ma.id).maybeSingle();
+              const keptCreative = (existingAd?.creative || {}) as Record<string, unknown>;
+              const leadFormId = leadFormIdOf(creative) || (keptCreative.lead_form_id as string | undefined) || null;
+              const mediaUrl = creative.image_url || creative.thumbnail_url || null;
               const adFields: Record<string, unknown> = {
                 ad_set_id: adSetRowId,
                 meta_ad_id: ma.id,
@@ -820,12 +850,12 @@ serve(async (req) => {
                 headline: creative.title || linkData.name || null,
                 description: linkData.description || null,
                 call_to_action: creative.call_to_action_type || linkData.call_to_action?.type || null,
-                destination_url: linkData.link || creative.link_url || null,
-                creative: { media_url: creative.image_url || creative.thumbnail_url || null },
-                creative_type: (creative.image_url || creative.thumbnail_url) ? 'image_link' : 'link',
+                destination_url: leadFormId ? null : (linkData.link || creative.link_url || null),
+                // Merged, so settings this app saved on the ad (video, page, lead form) survive an import.
+                creative: { ...keptCreative, media_url: mediaUrl ?? keptCreative.media_url ?? null, ...(leadFormId ? { lead_form_id: leadFormId } : {}) },
+                creative_type: leadFormId ? 'lead_form' : existingAd?.creative_type === 'video' ? 'video' : mediaUrl ? 'image_link' : 'link',
                 last_synced_at: now,
               };
-              const { data: existingAd } = await supabase.from('meta_ads').select('id').eq('meta_ad_id', ma.id).maybeSingle();
               if (existingAd?.id) {
                 await supabase.from('meta_ads').update(adFields).eq('id', existingAd.id);
               } else {
@@ -1287,6 +1317,42 @@ serve(async (req) => {
       const { token } = await leadPageToken(pageId);
       const created = await graph(`/${pageId}/leadgen_forms`, token, { method: 'POST', body: buildLeadFormPayload(input) });
       return json({ success: true, form: { id: String(created.id), external_id: String(created.id), name: String(input.name).trim(), status: 'ACTIVE', leads_count: 0, imported: false, created_at: new Date().toISOString(), page_id: pageId } });
+    }
+
+    // Reads the latest answers on a lead-form ad from Meta. Nothing is written into the CRM.
+    if (action === 'sync_leads') {
+      const { data: ad } = await supabase.from('meta_ads').select('id, meta_ad_id, ad_set_id, creative').eq('id', body.ad_id).maybeSingle();
+      if (!ad) return json({ error: 'Ad not found' }, 404);
+      if (!ad.meta_ad_id) return json({ error: 'This ad has not been synced to Meta yet' }, 400);
+      const formId = String((ad.creative as { lead_form_id?: string } | null)?.lead_form_id || '');
+      if (!formId) return json({ error: 'This ad has no lead form' }, 400);
+      const { data: adSet } = await supabase.from('meta_ad_sets').select('page_id').eq('id', ad.ad_set_id).maybeSingle();
+      if (!adSet?.page_id) return json({ error: 'This ad set has no Facebook Page on record' }, 400);
+      try {
+        const { token } = await leadPageToken(String(adSet.page_id));
+        return json({ success: true, ...(await syncLeadsForAd(supabase, token, { id: ad.id, meta_ad_id: ad.meta_ad_id, lead_form_id: formId })) });
+      } catch (e) {
+        return json({ error: explainLeadError(e instanceof Error ? e.message : String(e)) }, 400);
+      }
+    }
+
+    // Live ad-level performance, read from Meta each time (nothing is stored).
+    if (action === 'ad_insights') {
+      const { data: ad } = await supabase.from('meta_ads').select('id, name, meta_ad_id').eq('id', body.ad_id).maybeSingle();
+      if (!ad) return json({ error: 'Ad not found' }, 404);
+      if (!ad.meta_ad_id) return json({ error: 'This ad has not been synced to Meta yet' }, 400);
+      const presets = new Set(['maximum', 'last_7d', 'last_14d', 'last_30d', 'this_month']);
+      try {
+        const res = await graph(`/${ad.meta_ad_id}/insights`, accessToken, {
+          params: {
+            fields: 'impressions,reach,clicks,unique_clicks,ctr,cpc,cpm,spend,frequency,actions,date_start,date_stop,account_currency',
+            date_preset: presets.has(body.date_preset) ? body.date_preset : 'maximum',
+          },
+        });
+        return json({ success: true, ad: { id: ad.id, name: ad.name }, totals: res?.data?.[0] ?? null });
+      } catch (e) {
+        return json({ error: e instanceof Error ? e.message : 'Could not read the figures from Meta' }, 502);
+      }
     }
 
     if (action === 'ads_list') {
