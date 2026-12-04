@@ -25,6 +25,8 @@ import { JourneyMembers } from "@/components/journey/JourneyMembers";
 import { EditJourneyDetailsDialog } from "@/components/journey/EditJourneyDetailsDialog";
 import { JourneyAudiencePreviewDialog } from "@/components/journey/JourneyAudiencePreviewDialog";
 import { useMessageResponseLiveCounts } from "@/hooks/useMessageResponseLiveCounts";
+import { useEngineFeatures } from "@/hooks/useEngineFeatures";
+import { entryBranches } from "@/lib/journeyEngine";
 
 import { MARKETING_SEGMENT_TYPES } from "@/lib/marketingSegments";
 
@@ -176,13 +178,20 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
   const { data: metaAdPushedCounts } = useQuery({
     queryKey: ["journey-meta-ad-links", journeyId],
     queryFn: async () => {
-      const { data, error } = await supabase.from("journey_meta_ad_links").select("node_id, pushed_count").eq("journey_id", journeyId);
+      const { data, error } = await supabase.from("journey_meta_ad_links").select("node_id, pushed_count, meta_custom_audience_row_id").eq("journey_id", journeyId);
       if (error) throw error;
-      return Object.fromEntries((data || []).map((r) => [r.node_id, r.pushed_count])) as Record<string, number>;
+      return {
+        counts: Object.fromEntries((data || []).map((r) => [r.node_id, r.pushed_count])) as Record<string, number>,
+        // Steps that own an audience. A step linked while "Don't push contacts" was on has none yet.
+        withAudience: (data || []).filter((r) => !!r.meta_custom_audience_row_id).map((r) => r.node_id as string),
+      };
     },
     enabled: !!journeyId,
   });
-  const metaAdLinkedNodeIds = new Set(Object.keys(metaAdPushedCounts || {}));
+  const metaAdLinkedNodeIds = new Set(metaAdPushedCounts?.withAudience || []);
+  const metaAdAnyLink = Object.keys(metaAdPushedCounts?.counts || {}).length > 0;
+  const engineFeatures = useEngineFeatures();
+  const branches = entryBranches(nodes as Array<{ id: string; type?: string }>, edges);
 
   // Schedule/pause status per Meta Ad node, and which ad sets other journeys already use.
   const { data: metaAdLinks } = useQuery({
@@ -213,7 +222,7 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
   // Meta spend (cached 5 min server-side) for the budget bar and node cards.
   const { data: metaSpend } = useQuery({
     queryKey: ["journey-meta-spend", journeyId],
-    enabled: !!journeyId && metaAdLinkedNodeIds.size > 0,
+    enabled: !!journeyId && metaAdAnyLink,
     staleTime: 5 * 60_000,
     queryFn: async () => {
       const r = await invoke({ action: "refresh-meta-spend", journey_id: journeyId });
@@ -277,6 +286,8 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
       toast.success(data.scheduled && data.start_date
         ? `Campaign scheduled to start ${new Date(data.start_date).toLocaleString()}`
         : `Journey published — ${data.newly_enrolled} retailer(s) enrolled`);
+      if (data.branch_warning) toast.warning(data.branch_warning);
+      for (const warning of data.meta_warnings || []) toast.warning(warning);
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -331,7 +342,7 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
         ...n,
         data: {
           ...n.data,
-          ...(typeof metaAdPushedCounts?.[n.id] === "number" ? { pushed_count: metaAdPushedCounts[n.id] } : {}),
+          ...(metaAdLinkedNodeIds.has(n.id) ? { pushed_count: metaAdPushedCounts?.counts[n.id] ?? 0 } : {}),
           link_applied_at: link?.applied_at ?? null, link_error: link?.last_error ?? null, link_paused: !!link?.paused_by_journey,
           link_budget: link?.applied_budget ?? null, link_budget_type: link?.applied_budget_type ?? null, link_spend: link?.spend_amount ?? null,
           journey_budget_cap: journey?.budget_cap ?? null,
@@ -467,6 +478,7 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
                 templates={templates}
                 adSets={adSets}
                 metaAdLinkedNodeIds={metaAdLinkedNodeIds}
+                engineFeatures={engineFeatures}
                 journeyWindow={{ start_date: journey?.start_date, end_date: journey?.end_date, budget_cap: journey?.budget_cap }}
                 metaAdLinks={metaAdLinks}
                 adSetSharing={adSetSharing}
@@ -482,6 +494,12 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
             )}
           </div>
           <p className="text-xs text-muted-foreground">Drag from a node's bottom handle to another node's top handle to connect steps. Decision and Message Response nodes have two outputs (No on the left, Yes on the right).</p>
+          {engineFeatures.has("entry_side_ads") && branches.sideAds.length > 0 && (
+            <p className="text-xs text-muted-foreground">A Meta Ad connected straight to Entry runs alongside the message path: every contact in the journey is added to its audience.</p>
+          )}
+          {branches.ignored.length > 0 && (
+            <p className="text-xs text-amber-700">Only one message path can start at Entry. The other steps connected directly to Entry will not run; chain them one after another instead.</p>
+          )}
         </TabsContent>
 
         <TabsContent value="settings">

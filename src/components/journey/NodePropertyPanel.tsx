@@ -19,6 +19,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Trash2, X } from "lucide-react";
+import { EARLY_EXIT_CONDITIONS } from "@/lib/journeyEngine";
 import { effectiveResponseTarget, isTemplateStep, templateLabel } from "@/lib/journeyResponseTargets";
 import type { LiveCounts } from "@/hooks/useMessageResponseLiveCounts";
 import { AD_SCHEDULE_MODES, adScheduleModeOf, resolveAdSchedule } from "@/lib/metaAdSchedule";
@@ -58,6 +59,8 @@ interface Props {
   templates: WhatsAppTemplate[];
   adSets: MetaAdSetOption[];
   metaAdLinkedNodeIds?: Set<string>;
+  /** What the deployed engine can run (see useEngineFeatures). */
+  engineFeatures?: Set<string>;
   /** Window of the journey this node belongs to (used by "Follow journey dates"). */
   journeyWindow?: { start_date?: string | null; end_date?: string | null; budget_cap?: number | null };
   metaAdLinks?: Record<string, MetaAdLinkInfo>;
@@ -73,7 +76,10 @@ interface Props {
   onClose: () => void;
 }
 
+const SENT_CONDITIONS = ["sent", "not_sent"];
 const CONDITIONS: { value: string; label: string }[] = [
+  { value: "sent", label: "Sent" },
+  { value: "not_sent", label: "Not Sent" },
   { value: "delivered", label: "Delivered" },
   { value: "not_delivered", label: "Not Delivered" },
   { value: "read", label: "Read" },
@@ -92,7 +98,7 @@ const WAIT_PRESETS: { label: string; value: number; unit: "minutes" | "hours" }[
   { label: "24 hr", value: 24, unit: "hours" },
 ];
 
-export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds, journeyWindow, metaAdLinks, adSetSharing, onApplyMetaSchedule, applyingMetaSchedule, nodes, edges, liveCounts, onChange, onDelete, onClose }: Props) {
+export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds, engineFeatures, journeyWindow, metaAdLinks, adSetSharing, onApplyMetaSchedule, applyingMetaSchedule, nodes, edges, liveCounts, onChange, onDelete, onClose }: Props) {
   const data = (node.data || {}) as Record<string, unknown>;
   const canDelete = node.type !== "entry" && node.type !== "exit";
   const selectedTemplate = templates.find((t) => t.id === (data.template_id as string));
@@ -333,7 +339,19 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
                   </div>
                 );
               })()}
-              {selectedAdSet && (
+              {(engineFeatures?.has("skip_audience_push") || !!data.skip_audience_push) && (
+                <label className="flex items-start gap-2 rounded-md border px-2.5 py-2 text-[11px]">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={!!data.skip_audience_push}
+                    onCheckedChange={(checked) => onChange(node.id, { ...data, skip_audience_push: !!checked })}
+                  />
+                  <span className="text-muted-foreground">
+                    Don't push contacts to Meta for this journey — keeps the ad set's current audience, for one that is already set up. Contacts still move to the next step, and schedule, budget and pause still apply.
+                  </span>
+                </label>
+              )}
+              {selectedAdSet && !data.skip_audience_push && (
                 isLinked ? (
                   <p className="text-[11px] rounded-md border bg-muted/40 px-2.5 py-2 text-muted-foreground">
                     Already linked — this ad set's audience is live and growing for this journey; re-activating won't replace it again.
@@ -394,7 +412,8 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
           const condition = (data.condition as string) || "read";
           const waitValue = Number(data.wait_value ?? 0);
           const waitUnit = (data.wait_unit as string) || "hours";
-          const showEarlyExit = ["read", "delivered", "replied"].includes(condition);
+          const showEarlyExit = EARLY_EXIT_CONDITIONS.includes(condition);
+          const conditions = CONDITIONS.filter((c) => !SENT_CONDITIONS.includes(c.value) || engineFeatures?.has("sent_conditions") || condition === c.value);
           const counts = liveCounts?.[node.id];
           return (
             <div className="space-y-3">
@@ -430,7 +449,7 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
                 <Select value={condition} onValueChange={(v) => onChange(node.id, { ...data, condition: v })}>
                   <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                   <SelectContent>
-                    {CONDITIONS.map((c) => <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>)}
+                    {conditions.map((c) => <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>)}
                   </SelectContent>
                 </Select>
               </div>

@@ -3,6 +3,8 @@ import { isMarketingSegment } from "@/lib/marketingSegments";
 import { UserPlus, MessageSquare, Clock, GitBranch, Flag, MessageCircle, Eye, Megaphone } from "lucide-react";
 
 const CONDITION_LABELS: Record<string, string> = {
+  sent: "Sent",
+  not_sent: "Not Sent",
   delivered: "Delivered",
   not_delivered: "Not Delivered",
   read: "Read",
@@ -143,10 +145,11 @@ export function MetaAdNode({ data, selected }: NodeProps) {
     link_applied_at?: string | null; link_error?: string | null; link_paused?: boolean;
     budget_mode?: string; budget_share_pct?: number | string | null; budget_custom_amount?: number | string | null; budget_custom_type?: string;
     link_budget?: number | null; link_budget_type?: string | null; link_spend?: number | null; journey_budget_cap?: number | null;
+    skip_audience_push?: boolean;
   };
   const inr = (n: number) => `₹${n.toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
   const shortDate = (iso?: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: "2-digit", month: "short" }) : "…");
-  const needsConfirmation = !!d.ad_set_row_id && typeof d.pushed_count !== "number" && !d.audience_replace_confirmed;
+  const needsConfirmation = !d.skip_audience_push && !!d.ad_set_row_id && typeof d.pushed_count !== "number" && !d.audience_replace_confirmed;
   return (
     <div className={`${base} border-indigo-400 ${selected ? "ring-2 ring-indigo-400" : ""}`}>
       <Handle type="target" position={Position.Top} />
@@ -155,7 +158,9 @@ export function MetaAdNode({ data, selected }: NodeProps) {
       </div>
       <p className="text-muted-foreground mt-1 truncate">{d.ad_set_name || "No ad set selected"}</p>
       {d.campaign_name && <p className="text-muted-foreground text-[10px] truncate">{d.campaign_name}</p>}
-      {typeof d.pushed_count === "number" && (
+      {d.skip_audience_push ? (
+        <p className="text-[10px] text-muted-foreground">Not pushing contacts to Meta</p>
+      ) : typeof d.pushed_count === "number" && (
         <p className="font-semibold mt-0.5">{d.pushed_count.toLocaleString()} pushed to audience</p>
       )}
       {d.schedule_mode === "follow_journey" && <p className="text-[10px] text-muted-foreground">Dates: follows journey</p>}

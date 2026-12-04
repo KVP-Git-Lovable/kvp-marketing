@@ -54,6 +54,8 @@ export function useMessageResponseLiveCounts(
         const sent = bucket.sent.size, delivered = bucket.delivered.size, read = bucket.read.size, failed = bucket.failed.size;
         const condition = (node.data?.condition as string) || "read";
         switch (condition) {
+          case "sent": result[node.id] = { yes: sent, no: failed }; break;
+          case "not_sent": result[node.id] = { yes: failed, no: sent }; break;
           case "read": result[node.id] = { yes: read, no: delivered - read }; break;
           case "not_read": result[node.id] = { yes: delivered - read, no: read }; break;
           case "delivered": result[node.id] = { yes: delivered, no: sent - delivered }; break;

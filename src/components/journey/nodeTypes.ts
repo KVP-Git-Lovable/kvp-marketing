@@ -18,6 +18,7 @@ export interface DecisionNodeData {
   condition: "sent_ok";
 }
 export type MessageResponseCondition =
+  | "sent" | "not_sent"
   | "delivered" | "not_delivered"
   | "read" | "not_read"
   | "replied" | "not_replied"
