@@ -426,6 +426,7 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
                 onPaneClick={() => setSelectedId(null)}
                 nodeTypes={journeyNodeTypes}
                 fitView
+                fitViewOptions={{ maxZoom: 1 }}
               >
                 <Background />
                 <Controls />

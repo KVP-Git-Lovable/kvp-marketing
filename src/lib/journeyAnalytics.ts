@@ -146,21 +146,23 @@ export function computeJourneyAnalytics(input: AnalyticsInput) {
     else segments.lost++;
   }
 
-  // Health score (same weights as the reference implementation).
+  // Health score, scaled to typical WhatsApp broadcast results (about 70-95% delivered, 20-50% read,
+  // 1-10% replying), so each part reaches full points at a rate that can really be achieved.
   const deliveryRate = pct(delivered.size), readRate = pct(read.size), replyRate = pct(replied.size), failRate = pct(failedOnly.size);
-  let health = Math.min(30, deliveryRate * 0.3) + Math.min(30, readRate * 0.4) + Math.min(20, replyRate * 2) - Math.min(20, failRate);
+  let health = Math.min(30, deliveryRate * (30 / 70)) + Math.min(30, readRate * (30 / 35)) + Math.min(20, replyRate * 4)
+    - Math.min(20, Math.max(0, failRate - 10));
   health = Math.max(0, Math.min(100, Math.round(health + 40)));
   const strengths: string[] = [], areas: string[] = [];
-  if (deliveryRate >= 90) strengths.push("High delivery rate"); else areas.push("Delivery rate below 90%");
-  if (readRate >= 60) strengths.push("Good read rate"); else areas.push("Read rate below 60%");
-  if (replyRate >= 5) strengths.push("Engagement improving"); else areas.push("Reply rate is low");
-  if (failRate >= 5) areas.push("Failed deliveries elevated");
+  if (deliveryRate >= 70) strengths.push("High delivery rate"); else areas.push("Delivery rate below 70%");
+  if (readRate >= 25) strengths.push("Good read rate"); else areas.push("Read rate below 25%");
+  if (replyRate >= 2) strengths.push("Engagement improving"); else areas.push("Reply rate is low");
+  if (failRate >= 15) areas.push("Failed deliveries elevated");
 
   const insights: Array<{ kind: "info" | "warn" | "success"; text: string }> = [];
   if (entered > 0) {
-    if (readRate > 60) insights.push({ kind: "success", text: `Strong read rate at ${readRate.toFixed(1)}%` });
-    else if (readRate < 30 && entered > 20) insights.push({ kind: "warn", text: `Read rate is low at ${readRate.toFixed(1)}%` });
-    if (failRate > 10) insights.push({ kind: "warn", text: `Failed delivery rate is high (${failRate.toFixed(1)}%)` });
+    if (readRate > 35) insights.push({ kind: "success", text: `Strong read rate at ${readRate.toFixed(1)}%` });
+    else if (readRate < 15 && entered > 20) insights.push({ kind: "warn", text: `Read rate is low at ${readRate.toFixed(1)}%` });
+    if (failRate > 20) insights.push({ kind: "warn", text: `Failed delivery rate is high (${failRate.toFixed(1)}%)` });
   }
   let bestH = -1, bestV = 0;
   for (let d = 0; d < 7; d++) for (let h = 0; h < 24; h++) if (heat[d][h] > bestV) { bestV = heat[d][h]; bestH = h; }

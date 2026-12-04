@@ -215,12 +215,10 @@ export function JourneyAnalyticsPanel({ journeyId, canvasData, enrolledCount, co
               <div key={f.label} className="flex items-center gap-2 text-xs">
                 <span className="w-24 shrink-0 text-muted-foreground">{f.label}</span>
                 <div className="flex-1 h-7 rounded bg-muted overflow-hidden relative">
-                  <div className="h-full rounded flex items-center justify-end pr-2 text-white font-medium"
-                    style={{ width: `${Math.max((f.count / maxFunnel) * 100, f.count > 0 ? 8 : 0)}%`, background: FUNNEL_COLORS[i % FUNNEL_COLORS.length] }}>
-                    {f.count > 0 ? f.count.toLocaleString("en-IN") : ""}
-                  </div>
-                  {f.count === 0 && <span className="absolute right-2 top-1.5 text-muted-foreground">0</span>}
+                  <div className="h-full rounded"
+                    style={{ width: `${Math.max((f.count / maxFunnel) * 100, f.count > 0 ? 8 : 0)}%`, background: FUNNEL_COLORS[i % FUNNEL_COLORS.length] }} />
                 </div>
+                <span className="w-14 shrink-0 text-right font-medium">{f.count.toLocaleString("en-IN")}</span>
                 <span className="w-12 text-right text-muted-foreground">{first ? ((f.count / first) * 100).toFixed(1) : "0.0"}%</span>
               </div>
             ))}

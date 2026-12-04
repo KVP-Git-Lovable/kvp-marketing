@@ -12,6 +12,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Plus, X, Workflow } from "lucide-react";
 import { toast } from "sonner";
 import { canCreateMarketingListView } from "@/lib/communicationSetupErrors";
+import { addContactsToListView } from "./listViewMembers";
 
 export type DatabaseType = "institutional" | "distributor" | "event";
 
@@ -40,7 +41,26 @@ interface Props {
   // "Create List View from Selected States" action). Ignored when
   // editing an existing listView.
   initialFilters?: FilterRow[];
+  // Contact ids to add as explicit members once a brand-new List View is created
+  // (e.g. "Add to List View" -> "+ Create new list view" from a row selection).
+  // Only applies when creating (listView === null). If the user leaves Filters
+  // empty, the List View is scoped to exactly these contacts (see NO_FILTER_MATCH
+  // below) rather than "every contact in this Category".
+  seedMemberIds?: string[];
+  // Fired after seedMemberIds have been successfully added as members of the
+  // newly created List View, so the caller can clear its own row selection.
+  onSeeded?: () => void;
 }
+
+// Guaranteed to match zero rows through the normal filter path (no real contact will
+// ever have this email). Used only when creating a List View seeded from an explicit
+// selection (seedMemberIds) and the user left Filters empty: without this, empty
+// filters would mean "every contact in this Category" (the existing, intentional
+// behavior for a normal filter-based List View), which is not what a selection-based
+// List View should contain. marketing-list-view-resolve unions filter-matches with
+// marketing_contact_list_view_members with no Category constraint on the latter, so
+// the saved List View ends up containing exactly the seeded members.
+const NO_FILTER_MATCH: FilterRow = { field: "email", operator: "equals", value: "__list-view-members-only__@no-match.invalid" };
 
 const CATEGORY_LABELS: Record<DatabaseType, string> = {
   institutional: "Institutional", distributor: "Distributor", event: "Event",
@@ -66,7 +86,7 @@ async function invokeEdge(fn: string, payload: Record<string, unknown>) {
   return json;
 }
 
-export function MarketingListViewBuilder({ open, onOpenChange, initialDatabaseType, listView, initialFilters }: Props) {
+export function MarketingListViewBuilder({ open, onOpenChange, initialDatabaseType, listView, initialFilters, seedMemberIds, onSeeded }: Props) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
@@ -81,9 +101,24 @@ export function MarketingListViewBuilder({ open, onOpenChange, initialDatabaseTy
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, listView]);
 
+  // Once a Category is picked while creating, auto-fill a sensible default Name if the
+  // user hasn't typed one yet, so "Create List View" doesn't stay disabled just because
+  // Name looks optional while Category + the matching count already look ready. Never
+  // overwrites a name the user already typed, and never runs while editing.
+  useEffect(() => {
+    if (!open || listView || !category || name.trim()) return;
+    setName(`${CATEGORY_LABELS[category]} — ${new Date().toLocaleDateString()}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, category, listView]);
+
   const previewQuery = useQuery({
-    queryKey: ["marketing-list-view-preview", category, JSON.stringify(filters)],
-    queryFn: () => invokeEdge("marketing-list-view-resolve", { database_type: category, filters, mode: "preview", limit: 5 }),
+    queryKey: ["marketing-list-view-preview", category, JSON.stringify(filters), listView?.id],
+    // Pass list_view_id when editing a saved List View so the count includes
+    // explicit members (marketing_contact_list_view_members), not just filter
+    // matches — otherwise a selection-seeded List View (filters intentionally
+    // match nothing) always shows "0 matching contacts" even though it has
+    // real members.
+    queryFn: () => invokeEdge("marketing-list-view-resolve", { database_type: category, filters, mode: "preview", limit: 5, list_view_id: listView?.id }),
     enabled: open && !!category,
   });
 
@@ -95,9 +130,15 @@ export function MarketingListViewBuilder({ open, onOpenChange, initialDatabaseTy
       if (!canCreateMarketingListView(category)) {
         throw new Error("This database type cannot be saved as a list view. No list view was created.");
       }
-      return invokeEdge("marketing-list-views", { action: "create", database_type: category, name, filters });
+      const effectiveFilters = filters.length > 0 ? filters : (seedMemberIds?.length ? [NO_FILTER_MATCH] : filters);
+      return invokeEdge("marketing-list-views", { action: "create", database_type: category, name, filters: effectiveFilters });
     },
-    onSuccess: () => {
+    onSuccess: async (data: { id: string }) => {
+      if (!listView && seedMemberIds?.length) {
+        const { error } = await addContactsToListView(seedMemberIds, data.id, name);
+        if (error) toast.error(`List View created, but adding the selected leads failed: ${error}`);
+        else onSeeded?.();
+      }
       queryClient.invalidateQueries({ queryKey: ["marketing-list-views"] });
       toast.success(listView ? "List View updated" : "List View created");
       onOpenChange(false);
@@ -195,6 +236,11 @@ export function MarketingListViewBuilder({ open, onOpenChange, initialDatabaseTy
               <span className="text-2xl font-bold">{previewQuery.data?.count ?? "—"}</span>
               <span className="text-xs text-muted-foreground">matching contacts</span>
             </div>
+            {!listView && (seedMemberIds?.length ?? 0) > 0 && (
+              <p className="text-xs text-muted-foreground mt-1">
+                Plus {seedMemberIds!.length} selected lead{seedMemberIds!.length === 1 ? "" : "s"} added directly to this List View.
+              </p>
+            )}
           </div>
 
           {(previewQuery.data?.rows?.length || 0) > 0 && (

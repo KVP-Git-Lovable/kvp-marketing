@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { databaseToSegmentType } from "@/lib/marketingSegments";
+import { phoneKey, repliedJourneys } from "@/lib/leadReplies";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -21,6 +22,7 @@ interface Props {
 
 const STATUS_STEPS = [
   { value: "new", label: "New" },
+  { value: "initial_interest", label: "Initial Interest" },
   { value: "in_discussion", label: "In Discussion" },
   { value: "interested", label: "Interested" },
   { value: "converted", label: "Converted" },
@@ -157,7 +159,102 @@ export function LeadDetailPanel({ open, onOpenChange, contactId, onChanged }: Pr
 
   const contact = contactQuery.data;
   const isDisqualified = contact?.status === "not_interested" || contact?.status === "wrong_data";
-  const currentStepIndex = contact ? STATUS_STEPS.findIndex((s) => s.value === contact.status) : -1;
+
+  // "Initial Interest" is never written to marketing_contacts.status — it's a pure display nudge:
+  // while a lead's real status is still "new", a detected WhatsApp reply (any journey) shows them
+  // one stage further along. Once a rep manually advances the real status, that takes over as-is.
+  const repliedJourneysQuery = useQuery({
+    queryKey: ["marketing-lead-replied-journeys", contactId, contact?.phone],
+    enabled: open && !!contactId && !!contact?.phone,
+    queryFn: async () => {
+      const phone = phoneKey(contact?.phone);
+      if (!phone) return [];
+
+      const { data: enrollments, error: enrErr } = await supabase
+        .from("marketing_journey_enrollments").select("journey_id, enrolled_at").eq("contact_id", contactId);
+      if (enrErr) throw enrErr;
+      if (!enrollments || enrollments.length === 0) return [];
+
+      const journeyIds = Array.from(new Set(enrollments.map((e) => e.journey_id)));
+      const { data: journeys, error: jErr } = await supabase.from("journeys").select("id, name").in("id", journeyIds);
+      if (jErr) throw jErr;
+      const journeyNames = new Map<string, string>((journeys || []).map((j) => [j.id, j.name]));
+
+      // Narrowed to this number in the database, so other people's replies cannot crowd it out.
+      const since = enrollments.map((e) => e.enrolled_at).sort()[0];
+      const { data: inbound, error: inErr } = await supabase
+        .from("whatsapp_messages").select("from_number, body, created_at").eq("direction", "inbound")
+        .ilike("from_number", `%${phone}`).gte("created_at", since).order("created_at").limit(1000);
+      if (inErr) throw inErr;
+      return repliedJourneys(contact?.phone, enrollments, inbound || [], journeyNames);
+    },
+  });
+
+  const hasReplied = (repliedJourneysQuery.data || []).length > 0;
+  const realStepIndex = contact ? STATUS_STEPS.findIndex((s) => s.value === contact.status) : -1;
+  const currentStepIndex = realStepIndex === 0 && hasReplied ? 1 : realStepIndex;
+
+  // "Campaigns" card — a lead counts as being in a Custom Audience if they're a member of the
+  // List View that audience was linked to (meta_custom_audiences.source_list_view_id). Meta's own
+  // Custom Audience API never exposes real membership back to this app, so this reuses the List
+  // View membership already resolved above rather than tracking membership separately.
+  const campaignsQuery = useQuery({
+    queryKey: ["marketing-lead-campaigns", contactId, contact?.email, (membershipQuery.data || []).map((lv) => lv.id).join(",")],
+    enabled: open && !!contactId && !membershipQuery.isLoading && (membershipQuery.data || []).length > 0,
+    retry: false,
+    queryFn: async () => {
+      const listViewIds = (membershipQuery.data || []).map((lv) => lv.id);
+
+      const { data: audiences, error: audErr } = await supabase
+        .from("meta_custom_audiences").select("id").in("source_list_view_id", listViewIds);
+      if (audErr) throw audErr;
+      const audienceIds = (audiences || []).map((a) => a.id);
+      if (audienceIds.length === 0) return [];
+
+      const { data: linkedAdSets, error: asErr } = await supabase
+        .from("meta_ad_sets").select("id, campaign_id").in("custom_audience_row_id", audienceIds);
+      if (asErr) throw asErr;
+      const campaignIds = Array.from(new Set((linkedAdSets || []).map((a) => a.campaign_id)));
+      if (campaignIds.length === 0) return [];
+
+      const { data: campaigns, error: cErr } = await supabase
+        .from("meta_campaigns").select("id, name").in("id", campaignIds).eq("status", "active");
+      if (cErr) throw cErr;
+      if (!campaigns || campaigns.length === 0) return [];
+
+      const { data: campaignAdSets, error: casErr } = await supabase
+        .from("meta_ad_sets").select("id, campaign_id").in("campaign_id", campaigns.map((c) => c.id));
+      if (casErr) throw casErr;
+      const adSetToCampaign = new Map((campaignAdSets || []).map((a) => [a.id, a.campaign_id]));
+
+      const submittedCampaignIds = new Set<string>();
+      const email = (contact?.email || "").trim().toLowerCase();
+      const adSetIds = Array.from(adSetToCampaign.keys());
+      if (email && adSetIds.length > 0) {
+        const { data: leadAds, error: laErr } = await supabase
+          .from("meta_ads").select("id, ad_set_id, creative").in("ad_set_id", adSetIds).not("creative->>lead_form_id", "is", null);
+        if (laErr) throw laErr;
+        const adIds = (leadAds || []).map((a) => a.id);
+        const adToCampaign = new Map((leadAds || []).map((a) => [a.id, adSetToCampaign.get(a.ad_set_id)]));
+        if (adIds.length > 0) {
+          const { data: submissions, error: subErr } = await supabase
+            .from("meta_lead_submissions").select("ad_id, field_data").in("ad_id", adIds);
+          if (subErr) throw subErr;
+          for (const s of submissions || []) {
+            const fieldData = (s.field_data || []) as Array<{ name: string; values?: string[] }>;
+            const fm: Record<string, string> = {};
+            for (const f of fieldData) fm[String(f.name).toLowerCase()] = (f.values || []).join(", ");
+            if ((fm.email || "").trim().toLowerCase() === email) {
+              const cid = adToCampaign.get(s.ad_id);
+              if (cid) submittedCampaignIds.add(cid);
+            }
+          }
+        }
+      }
+
+      return campaigns.map((c) => ({ id: c.id, name: c.name, submitted: submittedCampaignIds.has(c.id) }));
+    },
+  });
 
   const convert = (listViewId: string) => {
     const segmentType = databaseToSegmentType(contactDatabaseType);
@@ -200,7 +297,7 @@ export function LeadDetailPanel({ open, onOpenChange, contactId, onChanged }: Pr
                 >
                   Add Note
                 </Button>
-                {contactDatabaseType !== "event" && (membershipQuery.data || []).length > 0 && (
+                {(membershipQuery.data || []).length > 0 && (
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button size="sm" className="bg-accent-gold hover:bg-accent-gold/90 text-accent-gold-foreground">
@@ -243,8 +340,10 @@ export function LeadDetailPanel({ open, onOpenChange, contactId, onChanged }: Pr
                       <button
                         type="button"
                         onClick={() => statusMutation.mutate(step.value)}
-                        className="flex items-center gap-1.5 shrink-0"
-                        disabled={statusMutation.isPending}
+                        className="flex items-center gap-1.5 shrink-0 disabled:cursor-default"
+                        // Initial Interest is worked out from replies; it cannot be saved as a status.
+                        disabled={statusMutation.isPending || step.value === "initial_interest"}
+                        title={step.value === "initial_interest" ? "Shown automatically when a New lead replies on WhatsApp" : undefined}
                       >
                         {done ? (
                           <div className="h-5 w-5 rounded-full bg-accent-gold flex items-center justify-center shrink-0">
@@ -310,6 +409,41 @@ export function LeadDetailPanel({ open, onOpenChange, contactId, onChanged }: Pr
                     <div className="flex flex-wrap gap-1.5">
                       {(membershipQuery.data || []).map((lv) => (
                         <Badge key={lv.id} variant="outline" className="text-xs bg-accent-gold/15 text-accent-gold border-accent-gold/30">{lv.name}</Badge>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-lg border bg-card p-4 space-y-2">
+                  <p className="text-sm font-semibold">Campaigns</p>
+                  {membershipQuery.isLoading || campaignsQuery.isLoading || repliedJourneysQuery.isLoading ? (
+                    <p className="text-xs text-muted-foreground">Checking...</p>
+                  ) : campaignsQuery.isError && (repliedJourneysQuery.data || []).length === 0 ? (
+                    <p className="text-xs text-muted-foreground">Campaign links are not available yet (database update pending).</p>
+                  ) : (campaignsQuery.data || []).length === 0 && (repliedJourneysQuery.data || []).length === 0 ? (
+                    <p className="text-xs text-muted-foreground">Not linked to any active campaign's audience.</p>
+                  ) : (
+                    <div className="space-y-2">
+                      {(campaignsQuery.data || []).length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {(campaignsQuery.data || []).map((c) => (
+                            <span key={c.id} className="inline-flex items-center gap-1.5">
+                              <Badge variant="outline" className="text-xs bg-sky-500/10 text-sky-700 border-sky-500/30">{c.name}</Badge>
+                              {c.submitted && (
+                                <span className="text-[11px] font-medium text-green-600">Response submitted</span>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {(repliedJourneysQuery.data || []).map((j) => (
+                        <div key={j.journeyId} className="rounded-md bg-emerald-50 border border-emerald-200 px-2.5 py-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <Badge variant="outline" className="text-xs bg-emerald-500/10 text-emerald-700 border-emerald-500/30">{j.journeyName}</Badge>
+                            <span className="text-[11px] font-medium text-green-600">Replied</span>
+                          </div>
+                          {j.snippet && <p className="text-xs text-muted-foreground mt-1 italic">"{j.snippet}"</p>}
+                        </div>
                       ))}
                     </div>
                   )}

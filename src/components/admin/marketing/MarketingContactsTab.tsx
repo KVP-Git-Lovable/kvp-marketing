@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { databaseToSegmentType } from "@/lib/marketingSegments";
+import { leadSearchFilter } from "@/lib/leadSearch";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/db";
@@ -15,10 +16,12 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuSeparator, DropdownMenuLabel, DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { PaginationControls } from "@/components/ui/PaginationControls";
 import { Upload, FileSpreadsheet, Search, Plus, Pencil, Download, Filter, ListFilter, List, LayoutGrid, ChevronRight, Workflow } from "lucide-react";
 import { toast } from "sonner";
 import { MarketingListViewBuilder, type DatabaseType, type FilterRow } from "./MarketingListViewBuilder";
 import { LeadDetailPanel } from "./LeadDetailPanel";
+import { addContactsToListView } from "./listViewMembers";
 
 const STATUS_OPTIONS = [
   { value: "new", label: "New" },
@@ -30,6 +33,9 @@ const STATUS_OPTIONS = [
 
 const STATUS_META: Record<string, { label: string; className: string }> = {
   new: { label: "New", className: "bg-muted text-muted-foreground" },
+  // Virtual filter value only — never a real marketing_contacts.status value (see
+  // interestFilterQuery below, and the same idea as the stepper in LeadDetailPanel.tsx.
+  initial_interest: { label: "Initial Interest", className: "bg-emerald-100 text-emerald-700" },
   in_discussion: { label: "In Discussion", className: "bg-blue-100 text-blue-700" },
   interested: { label: "Interested", className: "bg-green-100 text-green-700" },
   not_interested: { label: "Not Interested", className: "bg-red-100 text-red-700" },
@@ -104,10 +110,13 @@ export function MarketingContactsTab() {
   const [selectedCountries, setSelectedCountries] = useState<string[]>([]);
   const [selectedStatuses, setSelectedStatuses] = useState<string[]>([]);
   const [selectedSources, setSelectedSources] = useState<string[]>([]);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [activeFilterField, setActiveFilterField] = useState<FilterField>("state");
   const [builderOpen, setBuilderOpen] = useState(false);
   const [editingListView, setEditingListView] = useState<any | null>(null);
   const [prefillFilters, setPrefillFilters] = useState<FilterRow[] | undefined>(undefined);
+  const [seedMemberIds, setSeedMemberIds] = useState<string[] | undefined>(undefined);
   const [activeListViewId, setActiveListViewId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<"list" | "board">("list");
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
@@ -162,23 +171,39 @@ export function MarketingContactsTab() {
 
   const activeListView = (listViewsQuery.data || []).find((lv: any) => lv.id === activeListViewId) || null;
 
+  // "Initial Interest" (filter only): a New lead who has replied on WhatsApp since joining a journey.
+  // The database works it out (docs/lead-management-port.sql); until that is run, the option is hidden.
+  const interestFilterQuery = useQuery({
+    queryKey: ["marketing-contacts-interest-filter-available"],
+    staleTime: 5 * 60_000,
+    retry: false,
+    queryFn: async () => {
+      const { error } = await supabase.rpc("marketing_contacts_by_status", { p_statuses: [] }).limit(1);
+      return !error;
+    },
+  });
+  const statusFilterValues = interestFilterQuery.data ? STATUS_FILTER_VALUES : STATUS_FILTER_VALUES.filter((v) => v !== "initial_interest");
+
   const browserQuery = useQuery({
-    queryKey: ["marketing-contacts-browser", search, selectedCategories.join(","), selectedStates.join(","), selectedCountries.join(","), selectedStatuses.join(","), selectedSources.join(","), activeListViewId],
+    queryKey: ["marketing-contacts-browser", search, selectedCategories.join(","), selectedStates.join(","), selectedCountries.join(","), selectedStatuses.join(","), selectedSources.join(","), activeListViewId, page, pageSize],
     queryFn: async () => {
       if (activeListViewId) {
-        const result = await invokeEdge("marketing-list-view-resolve", { list_view_id: activeListViewId, mode: "preview", limit: 25 });
+        const result = await invokeEdge("marketing-list-view-resolve", { list_view_id: activeListViewId, mode: "preview", limit: pageSize, offset: (page - 1) * pageSize });
         return { rows: result.rows as any[], total: result.count as number };
       }
-      let query = supabase
-        .from("marketing_contacts")
-        .select("id, name, phone, email, website, state, country, status, lead_source, database_type", { count: "exact" });
-      if (search.trim()) query = query.ilike("name", `%${search.trim()}%`);
+      const columns = "id, name, phone, email, website, state, country, status, lead_source, database_type";
+      const byInterest = selectedStatuses.includes("initial_interest");
+      let query: any = byInterest
+        ? supabase.rpc("marketing_contacts_by_status", { p_statuses: selectedStatuses }, { count: "exact" }).select(columns)
+        : supabase.from("marketing_contacts").select(columns, { count: "exact" });
+      const searchFilter = leadSearchFilter(search);
+      if (searchFilter) query = query.or(searchFilter);
       if (selectedCategories.length > 0) query = query.in("database_type", selectedCategories);
       if (selectedStates.length > 0) query = query.in("state", selectedStates);
       if (selectedCountries.length > 0) query = query.in("country", selectedCountries);
-      if (selectedStatuses.length > 0) query = query.in("status", selectedStatuses);
+      if (selectedStatuses.length > 0 && !byInterest) query = query.in("status", selectedStatuses);
       if (selectedSources.length > 0) query = query.in("lead_source", selectedSources);
-      const { data, error, count } = await query.order("name").limit(25);
+      const { data, error, count } = await query.order("name").range((page - 1) * pageSize, page * pageSize - 1);
       if (error) throw error;
       return { rows: data || [], total: count || 0 };
     },
@@ -214,7 +239,8 @@ export function MarketingContactsTab() {
 
   useEffect(() => {
     setSelectedRowIds(new Set());
-  }, [search, selectedCategories, selectedStates, selectedCountries, selectedStatuses, selectedSources, activeListViewId]);
+    setPage(1);
+  }, [search, selectedCategories, selectedStates, selectedCountries, selectedStatuses, selectedSources, activeListViewId, pageSize]);
 
   const invalidateLeads = () => {
     queryClient.invalidateQueries({ queryKey: ["marketing-contacts-browser"] });
@@ -382,18 +408,20 @@ export function MarketingContactsTab() {
   const bulkAddToListView = async (listViewId: string, listViewName: string) => {
     const ids = Array.from(selectedRowIds);
     if (ids.length === 0) return;
-    const members = ids.map((id) => ({ list_view_id: listViewId, contact_id: id }));
-    const { error } = await supabase
-      .from("marketing_contact_list_view_members")
-      .upsert(members, { onConflict: "list_view_id,contact_id", ignoreDuplicates: true });
+    const { error } = await addContactsToListView(ids, listViewId, listViewName);
     if (error) {
-      toast.error(error.message);
+      toast.error(error);
       return;
     }
-    const logs = ids.map((id) => ({ contact_id: id, type: "list_view_added", body: `Added to List View "${listViewName}"` }));
-    await supabase.from("marketing_leads_activity_log").insert(logs);
     toast.success(`Added ${ids.length} lead${ids.length === 1 ? "" : "s"} to "${listViewName}"`);
     setSelectedRowIds(new Set());
+  };
+
+  const openCreateListViewFromSelection = () => {
+    setEditingListView(null);
+    setPrefillFilters(undefined);
+    setSeedMemberIds(Array.from(selectedRowIds));
+    setBuilderOpen(true);
   };
 
   const handleConvertActiveListView = () => {
@@ -519,21 +547,30 @@ export function MarketingContactsTab() {
               );
             })}
             <div className="h-5 w-px bg-border shrink-0" />
-            {(listViewsQuery.data || []).map((lv: any) => (
-              <button
-                key={lv.id}
-                type="button"
-                onClick={() => setActiveListViewId(lv.id)}
-                className={`shrink-0 text-xs font-semibold rounded-full px-3 py-1.5 border transition-colors ${
-                  activeListViewId === lv.id ? "bg-primary text-primary-foreground border-primary" : "bg-muted/50 text-muted-foreground border-transparent hover:border-border"
-                }`}
-              >
-                {lv.name}
-                <span className={`ml-1.5 inline-block align-middle rounded-full px-1.5 py-0.5 text-[10px] ${CATEGORY_META[lv.database_type as DatabaseType]?.className}`}>
-                  {CATEGORY_META[lv.database_type as DatabaseType]?.label}
-                </span>
-              </button>
-            ))}
+            {(() => {
+              const activeCategory = selectedCategories.length === 1 ? (selectedCategories[0] as DatabaseType) : null;
+              const categoryListViews = activeCategory
+                ? (listViewsQuery.data || []).filter((lv: any) => lv.database_type === activeCategory)
+                : [];
+              const selectedValue = activeListViewId && categoryListViews.some((lv: any) => lv.id === activeListViewId) ? activeListViewId : "all";
+              return (
+                <Select
+                  value={selectedValue}
+                  onValueChange={(v) => setActiveListViewId(v === "all" ? null : v)}
+                  disabled={!activeCategory}
+                >
+                  <SelectTrigger className="h-8 w-[220px] shrink-0 text-xs">
+                    <SelectValue placeholder="Select a category first" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="all">All {activeCategory ? CATEGORY_META[activeCategory].label : ""}</SelectItem>
+                    {categoryListViews.map((lv: any) => (
+                      <SelectItem key={lv.id} value={lv.id}>{lv.name}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              );
+            })()}
             <button
               type="button"
               onClick={() => { setEditingListView(null); setPrefillFilters(undefined); setBuilderOpen(true); }}
@@ -556,7 +593,7 @@ export function MarketingContactsTab() {
                 <>
                   <div className="relative">
                     <Search className="h-4 w-4 absolute left-2.5 top-2.5 text-muted-foreground" />
-                    <Input className="pl-8 w-56" placeholder="Search name..." value={search} onChange={(e) => setSearch(e.target.value)} />
+                    <Input className="pl-8 w-64" placeholder="Search records..." value={search} onChange={(e) => setSearch(e.target.value)} />
                   </div>
                   <Button variant="outline" size="sm" onClick={() => setCreateOpen(true)}>
                     <Plus className="h-3.5 w-3.5 mr-1.5" /> Create Lead
@@ -598,7 +635,7 @@ export function MarketingContactsTab() {
                             ? { values: countriesQuery.data || [], loading: countriesQuery.isLoading, selected: selectedCountries, toggle: toggleCountry, clear: () => setSelectedCountries([]), label: (v: string) => v, empty: "No countries in this database yet." }
                             : activeFilterField === "source"
                             ? { values: SOURCE_FILTER_VALUES, loading: false, selected: selectedSources, toggle: toggleSource, clear: () => setSelectedSources([]), label: (v: string) => SOURCE_META[v]?.label || v, empty: "No sources yet." }
-                            : { values: STATUS_FILTER_VALUES, loading: false, selected: selectedStatuses, toggle: toggleStatus, clear: () => setSelectedStatuses([]), label: (v: string) => STATUS_META[v]?.label || v, empty: "No statuses yet." };
+                            : { values: statusFilterValues, loading: false, selected: selectedStatuses, toggle: toggleStatus, clear: () => setSelectedStatuses([]), label: (v: string) => STATUS_META[v]?.label || v, empty: "No statuses yet." };
                           if (config.values.length === 0) {
                             return <p className="px-2 py-1.5 text-xs text-muted-foreground">{config.loading ? "Loading..." : config.empty}</p>;
                           }
@@ -695,9 +732,13 @@ export function MarketingContactsTab() {
                     </DropdownMenu>
                     <DropdownMenu>
                       <DropdownMenuTrigger asChild>
-                        <Button variant="outline" size="sm" className="h-7 text-xs" disabled={(listViewsQuery.data || []).length === 0}>Add to List View</Button>
+                        <Button variant="outline" size="sm" className="h-7 text-xs">Add to List View</Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
+                        <DropdownMenuItem onClick={openCreateListViewFromSelection}>
+                          <Plus className="h-3.5 w-3.5 mr-1.5" /> Create new list view
+                        </DropdownMenuItem>
+                        {(listViewsQuery.data || []).length > 0 && <DropdownMenuSeparator />}
                         {(listViewsQuery.data || []).map((lv: any) => (
                           <DropdownMenuItem key={lv.id} onClick={() => bulkAddToListView(lv.id, lv.name)}>{lv.name}</DropdownMenuItem>
                         ))}
@@ -781,9 +822,41 @@ export function MarketingContactsTab() {
                   </TableBody>
                 </Table>
               </div>
-              {browserQuery.data && (
-                <p className="text-xs text-muted-foreground">Showing {rows.length} of {browserQuery.data.total} lead{browserQuery.data.total === 1 ? "" : "s"}{activeListView ? ` in "${activeListView.name}"` : ""}</p>
-              )}
+              {browserQuery.data && (() => {
+                const total = browserQuery.data.total;
+                const totalPages = Math.max(1, Math.ceil(total / pageSize));
+                const startIndex = total === 0 ? 0 : (page - 1) * pageSize + 1;
+                const endIndex = Math.min(page * pageSize, total);
+                return (
+                  <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 pt-2">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-muted-foreground">
+                        Per page{activeListView ? ` · in "${activeListView.name}"` : ""}
+                      </span>
+                      <Select value={String(pageSize)} onValueChange={(v) => setPageSize(Number(v))}>
+                        <SelectTrigger className="h-8 w-[72px] text-xs"><SelectValue /></SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="25">25</SelectItem>
+                          <SelectItem value="50">50</SelectItem>
+                          <SelectItem value="100">100</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <PaginationControls
+                      currentPage={page}
+                      totalPages={totalPages}
+                      startIndex={startIndex}
+                      endIndex={endIndex}
+                      totalItems={total}
+                      hasPrevPage={page > 1}
+                      hasNextPage={page < totalPages}
+                      onPrevPage={() => setPage((p) => Math.max(1, p - 1))}
+                      onNextPage={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      onGoToPage={setPage}
+                    />
+                  </div>
+                );
+              })()}
             </>
           ) : (
             <div className="overflow-x-auto pb-2">
@@ -930,10 +1003,12 @@ export function MarketingContactsTab() {
 
       <MarketingListViewBuilder
         open={builderOpen}
-        onOpenChange={setBuilderOpen}
+        onOpenChange={(o) => { setBuilderOpen(o); if (!o) setSeedMemberIds(undefined); }}
         initialDatabaseType={selectedCategories.length === 1 ? (selectedCategories[0] as DatabaseType) : undefined}
         listView={editingListView}
         initialFilters={prefillFilters}
+        seedMemberIds={seedMemberIds}
+        onSeeded={() => setSelectedRowIds(new Set())}
       />
 
       <LeadDetailPanel

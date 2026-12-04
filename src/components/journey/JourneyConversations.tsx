@@ -26,6 +26,21 @@ type Filter = (typeof FILTERS)[number];
 const personOf = (l: { contact_id: string | null; retailer_id: string | null }) => l.contact_id || l.retailer_id || "";
 const statusLabel = (s: string) => (s === "rate_limited" ? "Rate limited" : s.charAt(0).toUpperCase() + s.slice(1));
 
+// A contact can have more than one log row for the same step (a retried send). Show one per step, so a
+// successful send is never listed twice and a failure only shows when nothing for that step succeeded.
+const STATUS_RANK: Record<string, number> = { failed: 0, rate_limited: 0, queued: 1, sent: 2, delivered: 3, read: 4 };
+function dedupeByNode(logs: LogRow[]): LogRow[] {
+  const byNode = new Map<string, LogRow>();
+  for (const l of logs) {
+    const key = l.node_id || l.id;
+    const existing = byNode.get(key);
+    const rank = STATUS_RANK[l.status] ?? 0;
+    const existingRank = existing ? (STATUS_RANK[existing.status] ?? 0) : -1;
+    if (!existing || rank > existingRank || (rank === existingRank && l.created_at > existing.created_at)) byNode.set(key, l);
+  }
+  return Array.from(byNode.values()).sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
 export function JourneyConversations({ journeyId, journeyName, canvasData, onBack }: Props) {
   const [filter, setFilter] = useState<Filter>("All");
   const [search, setSearch] = useState("");
@@ -129,7 +144,7 @@ export function JourneyConversations({ journeyId, journeyName, canvasData, onBac
 
     return ids.map((id) => {
       const person = peopleQ.data?.get(id) || { id, name: "", phone: "" };
-      const logs = logsBy.get(id) || [];
+      const logs = dedupeByNode(logsBy.get(id) || []);
       const firstSent = logs[0] ? new Date(logs[0].created_at).getTime() : Infinity;
       const inbound = (inbBy.get(last10(person.phone)) || []).filter((m) => new Date(m.created_at).getTime() >= firstSent);
       const enrollment = enrBy.get(id);
