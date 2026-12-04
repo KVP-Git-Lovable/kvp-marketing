@@ -12841,6 +12841,7 @@ export type Database = {
           error_message: string | null
           id: string
           journey_id: string
+          lead_id: string | null
           node_id: string | null
           provider_message_id: string | null
           retailer_id: string | null
@@ -12856,6 +12857,7 @@ export type Database = {
           error_message?: string | null
           id?: string
           journey_id: string
+          lead_id?: string | null
           node_id?: string | null
           provider_message_id?: string | null
           retailer_id?: string | null
@@ -12870,6 +12872,7 @@ export type Database = {
           error_message?: string | null
           id?: string
           journey_id?: string
+          lead_id?: string | null
           node_id?: string | null
           provider_message_id?: string | null
           retailer_id?: string | null
@@ -12897,7 +12900,7 @@ export type Database = {
           journey_id: string
           last_error: string | null
           meta_ad_set_row_id: string
-          meta_custom_audience_row_id: string
+          meta_custom_audience_row_id: string | null
           node_id: string
           paused_by_journey: boolean
           pushed_count: number
@@ -12917,7 +12920,7 @@ export type Database = {
           journey_id: string
           last_error?: string | null
           meta_ad_set_row_id: string
-          meta_custom_audience_row_id: string
+          meta_custom_audience_row_id?: string | null
           node_id: string
           paused_by_journey?: boolean
           pushed_count?: number
@@ -12936,7 +12939,7 @@ export type Database = {
           journey_id?: string
           last_error?: string | null
           meta_ad_set_row_id?: string
-          meta_custom_audience_row_id?: string
+          meta_custom_audience_row_id?: string | null
           node_id?: string
           paused_by_journey?: boolean
           pushed_count?: number
@@ -14718,6 +14721,7 @@ export type Database = {
           origin_ref: string | null
           row_count: number
           source: string
+          source_list_view_id: string | null
           status: string
           updated_at: string
         }
@@ -14740,6 +14744,7 @@ export type Database = {
           origin_ref?: string | null
           row_count?: number
           source?: string
+          source_list_view_id?: string | null
           status?: string
           updated_at?: string
         }
@@ -14761,6 +14766,7 @@ export type Database = {
           origin_ref?: string | null
           row_count?: number
           source?: string
+          source_list_view_id?: string | null
           status?: string
           updated_at?: string
         }
@@ -14770,6 +14776,13 @@ export type Database = {
             columns: ["connection_id"]
             isOneToOne: false
             referencedRelation: "meta_connections"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "meta_custom_audiences_source_list_view_id_fkey"
+            columns: ["source_list_view_id"]
+            isOneToOne: false
+            referencedRelation: "marketing_contact_list_views"
             referencedColumns: ["id"]
           },
         ]
@@ -36092,6 +36105,39 @@ export type Database = {
       log_sensitive_access: {
         Args: { p_action: string; p_record_id: string; p_table_name: string }
         Returns: undefined
+      }
+      marketing_contacts_by_status: {
+        Args: { p_statuses: string[] }
+        Returns: {
+          address: string | null
+          business_details: string | null
+          city: string | null
+          converted_at: string | null
+          converted_by: string | null
+          converted_to_retailer_id: string | null
+          country: string | null
+          created_at: string
+          database_type: string
+          email: string | null
+          first_name: string | null
+          id: string
+          last_name: string | null
+          lead_source: string | null
+          name: string
+          phone: string | null
+          pincode: string | null
+          state: string | null
+          status: string
+          updated_at: string
+          uploaded_by: string | null
+          website: string | null
+        }[]
+        SetofOptions: {
+          from: "*"
+          to: "marketing_contacts"
+          isOneToOne: false
+          isSetofReturn: true
+        }
       }
       match_help_article: {
         Args: { p_language?: string; p_question: string }
