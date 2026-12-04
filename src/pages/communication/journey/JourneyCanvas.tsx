@@ -13,7 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   ArrowLeft, Users, MessageCircleMore, Clock, GitBranch, MessageCircle, Tag, LogOut,
-  Save, Play, Pause, BarChart3, Pencil, Megaphone, Undo2, Copy,
+  Save, Play, Pause, BarChart3, Pencil, Megaphone, Undo2, Copy, UserCheck,
 } from "lucide-react";
 import { toast } from "sonner";
 import { journeyNodeTypes } from "@/components/journey/JourneyNodes";
@@ -27,6 +27,10 @@ import { JourneyAudiencePreviewDialog } from "@/components/journey/JourneyAudien
 import { useMessageResponseLiveCounts } from "@/hooks/useMessageResponseLiveCounts";
 import { useEngineFeatures } from "@/hooks/useEngineFeatures";
 import { entryBranches } from "@/lib/journeyEngine";
+import { useAdResponseLiveCounts } from "@/hooks/useAdResponseLiveCounts";
+import { useMetaApiFeatures } from "@/hooks/useMetaApiFeatures";
+import { ViewLeadsDialog, type ViewLeadsAd } from "@/components/communication/meta/ViewLeadsDialog";
+import { ViewPerformanceDialog } from "@/components/communication/meta/ViewPerformanceDialog";
 
 import { MARKETING_SEGMENT_TYPES } from "@/lib/marketingSegments";
 
@@ -173,7 +177,26 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
     setLoaded(true);
   }, [journey, loaded, setNodes, setEdges]);
 
-  const { data: liveCounts } = useMessageResponseLiveCounts(journeyId, nodes, edges);
+  const { data: messageCounts } = useMessageResponseLiveCounts(journeyId, nodes, edges);
+  const { data: adCounts } = useAdResponseLiveCounts(journeyId, nodes);
+  const liveCounts = { ...messageCounts, ...adCounts };
+
+  const metaFeatures = useMetaApiFeatures();
+  const { data: adsByAdSet } = useQuery({
+    queryKey: ["meta-ads-for-journeys"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("meta_ads").select("id, name, meta_ad_id, ad_set_id, creative").not("meta_ad_id", "is", null);
+      if (error) throw error;
+      const grouped: Record<string, ViewLeadsAd[]> = {};
+      for (const a of data || []) {
+        const leadFormId = (a.creative as { lead_form_id?: string } | null)?.lead_form_id || null;
+        (grouped[a.ad_set_id] ||= []).push({ id: a.id, name: a.name, meta_ad_id: a.meta_ad_id, lead_form_id: leadFormId });
+      }
+      return grouped;
+    },
+  });
+  const [leadsAd, setLeadsAd] = useState<ViewLeadsAd | null>(null);
+  const [performanceAd, setPerformanceAd] = useState<ViewLeadsAd | null>(null);
 
   const { data: metaAdPushedCounts } = useQuery({
     queryKey: ["journey-meta-ad-links", journeyId],
@@ -245,13 +268,14 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
 
   const onConnect = useCallback((connection: Connection) => setEdges((eds) => addEdge(connection, eds)), [setEdges]);
 
-  const addNode = (type: "message" | "delay" | "decision" | "message_response" | "meta_ad" | "exit") => {
+  const addNode = (type: "message" | "delay" | "decision" | "message_response" | "meta_ad" | "ad_response" | "exit") => {
     const defaults: Record<string, Record<string, unknown>> = {
       message: { template_id: "" },
       delay: { duration: 1, unit: "hours" },
       decision: { condition: "sent_ok" },
       message_response: { condition: "read", wait_value: 1, wait_unit: "hours" },
       meta_ad: { ad_set_row_id: "", audience_replace_confirmed: false, schedule_mode: "follow_journey" },
+      ad_response: { condition: "submitted_lead", wait_value: 24, wait_unit: "hours" },
       exit: {},
     };
     const maxY = nodes.reduce((m, n) => Math.max(m, n.position.y), 0);
@@ -333,7 +357,7 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
   });
 
   const renderedNodes = nodes.map((n) => {
-    if (n.type === "message_response" && liveCounts?.[n.id]) {
+    if ((n.type === "message_response" || n.type === "ad_response") && liveCounts[n.id]) {
       return { ...n, data: { ...n.data, live: liveCounts[n.id] } };
     }
     if (n.type === "meta_ad") {
@@ -465,6 +489,11 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
                     <Button variant="ghost" size="sm" onClick={() => addNode("meta_ad")} title="Meta Ad Node">
                       <Megaphone className="h-4 w-4 mr-1" /> Meta Ad
                     </Button>
+                    {engineFeatures.has("ad_response") && (
+                      <Button variant="ghost" size="sm" onClick={() => addNode("ad_response")} title="Ad Response Node">
+                        <UserCheck className="h-4 w-4 mr-1" /> Ad Response
+                      </Button>
+                    )}
                     <Button variant="ghost" size="sm" onClick={() => addNode("exit")} title="Exit Node">
                       <LogOut className="h-4 w-4 mr-1" /> Exit
                     </Button>
@@ -479,6 +508,9 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
                 adSets={adSets}
                 metaAdLinkedNodeIds={metaAdLinkedNodeIds}
                 engineFeatures={engineFeatures}
+                adsByAdSet={metaFeatures.has("ad_insights") ? adsByAdSet : undefined}
+                onFetchLeads={setLeadsAd}
+                onViewPerformance={setPerformanceAd}
                 journeyWindow={{ start_date: journey?.start_date, end_date: journey?.end_date, budget_cap: journey?.budget_cap }}
                 metaAdLinks={metaAdLinks}
                 adSetSharing={adSetSharing}
@@ -493,7 +525,7 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
               />
             )}
           </div>
-          <p className="text-xs text-muted-foreground">Drag from a node's bottom handle to another node's top handle to connect steps. Decision and Message Response nodes have two outputs (No on the left, Yes on the right).</p>
+          <p className="text-xs text-muted-foreground">Drag from a node's bottom handle to another node's top handle to connect steps. Decision and response nodes have two outputs (No on the left, Yes on the right).</p>
           {engineFeatures.has("entry_side_ads") && branches.sideAds.length > 0 && (
             <p className="text-xs text-muted-foreground">A Meta Ad connected straight to Entry runs alongside the message path: every contact in the journey is added to its audience.</p>
           )}
@@ -539,6 +571,8 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
           currentDescription={journey.description}
         />
       )}
+      <ViewLeadsDialog ad={leadsAd} onOpenChange={(open) => !open && setLeadsAd(null)} />
+      <ViewPerformanceDialog ad={performanceAd} onOpenChange={(open) => !open && setPerformanceAd(null)} />
       {isMarketingJourney && listViewId && (
         <JourneyAudiencePreviewDialog
           open={audiencePreviewOpen}

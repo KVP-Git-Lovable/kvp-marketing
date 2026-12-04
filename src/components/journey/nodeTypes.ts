@@ -1,4 +1,4 @@
-export type JourneyNodeType = "entry" | "message" | "delay" | "decision" | "message_response" | "exit";
+export type JourneyNodeType = "entry" | "message" | "delay" | "decision" | "message_response" | "meta_ad" | "ad_response" | "exit";
 
 export interface EntryNodeData {
   category?: string;
@@ -31,6 +31,15 @@ export interface MessageResponseNodeData {
   wait_unit?: "minutes" | "hours" | "days";
   early_exit?: boolean;
 }
+export type AdResponseCondition = "submitted_lead" | "not_submitted_lead";
+export interface AdResponseNodeData {
+  target_node_id?: string;
+  target_node_label?: string;
+  condition?: AdResponseCondition;
+  wait_value?: number;
+  wait_unit?: "minutes" | "hours" | "days";
+  early_exit?: boolean;
+}
 export interface ExitNodeData {
   label?: string;
 }
@@ -41,4 +50,5 @@ export type JourneyNodeData =
   | DelayNodeData
   | DecisionNodeData
   | MessageResponseNodeData
+  | AdResponseNodeData
   | ExitNodeData;

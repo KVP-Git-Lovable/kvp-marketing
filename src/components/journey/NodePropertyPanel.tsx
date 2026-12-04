@@ -18,7 +18,8 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { Trash2, X } from "lucide-react";
+import { BarChart3, FileText, Trash2, X } from "lucide-react";
+import type { ViewLeadsAd } from "@/components/communication/meta/ViewLeadsDialog";
 import { EARLY_EXIT_CONDITIONS } from "@/lib/journeyEngine";
 import { effectiveResponseTarget, isTemplateStep, templateLabel } from "@/lib/journeyResponseTargets";
 import type { LiveCounts } from "@/hooks/useMessageResponseLiveCounts";
@@ -61,6 +62,10 @@ interface Props {
   metaAdLinkedNodeIds?: Set<string>;
   /** What the deployed engine can run (see useEngineFeatures). */
   engineFeatures?: Set<string>;
+  /** Synced ads per ad set, for the Fetch leads and View Performance buttons (empty until deployed). */
+  adsByAdSet?: Record<string, ViewLeadsAd[]>;
+  onFetchLeads?: (ad: ViewLeadsAd) => void;
+  onViewPerformance?: (ad: ViewLeadsAd) => void;
   /** Window of the journey this node belongs to (used by "Follow journey dates"). */
   journeyWindow?: { start_date?: string | null; end_date?: string | null; budget_cap?: number | null };
   metaAdLinks?: Record<string, MetaAdLinkInfo>;
@@ -90,6 +95,13 @@ const CONDITIONS: { value: string; label: string }[] = [
   { value: "undelivered", label: "Undelivered" },
 ];
 
+const AD_RESPONSE_CONDITIONS: { value: string; label: string }[] = [
+  { value: "submitted_lead", label: "Submitted a lead" },
+  { value: "not_submitted_lead", label: "Did not submit a lead" },
+];
+
+const nodeTitle = (type?: string) => (type === "message_response" ? "Message Response" : type === "ad_response" ? "Ad Response" : type);
+
 const WAIT_PRESETS: { label: string; value: number; unit: "minutes" | "hours" }[] = [
   { label: "Immediately", value: 0, unit: "hours" },
   { label: "30 min", value: 30, unit: "minutes" },
@@ -98,7 +110,7 @@ const WAIT_PRESETS: { label: string; value: number; unit: "minutes" | "hours" }[
   { label: "24 hr", value: 24, unit: "hours" },
 ];
 
-export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds, engineFeatures, journeyWindow, metaAdLinks, adSetSharing, onApplyMetaSchedule, applyingMetaSchedule, nodes, edges, liveCounts, onChange, onDelete, onClose }: Props) {
+export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds, engineFeatures, adsByAdSet, onFetchLeads, onViewPerformance, journeyWindow, metaAdLinks, adSetSharing, onApplyMetaSchedule, applyingMetaSchedule, nodes, edges, liveCounts, onChange, onDelete, onClose }: Props) {
   const data = (node.data || {}) as Record<string, unknown>;
   const canDelete = node.type !== "entry" && node.type !== "exit";
   const selectedTemplate = templates.find((t) => t.id === (data.template_id as string));
@@ -108,19 +120,20 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
   // canvas data matches what the panel displays even before the user
   // touches the dropdown.
   useEffect(() => {
-    if (node.type !== "message_response") return;
+    if (node.type !== "message_response" && node.type !== "ad_response") return;
+    const lookFor = node.type === "ad_response" ? "meta_ad" : "message";
     const saved = data.target_node_id as string | undefined;
     if (saved && nodes.some((n) => n.id === saved)) return;
-    const eff = effectiveResponseTarget({ id: node.id, type: node.type, data }, nodes, edges);
+    const eff = effectiveResponseTarget({ id: node.id, type: node.type, data }, nodes, edges, true, lookFor);
     if (!eff) return;
-    onChange(node.id, { ...data, target_node_id: eff.target.id, target_node_label: templateLabel(eff.target) });
+    onChange(node.id, { ...data, target_node_id: eff.target.id, target_node_label: templateLabel(eff.target, lookFor) });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node.id, data.target_node_id, nodes.length, edges.length]);
 
   return (
     <div className="w-72 shrink-0 border-l bg-card p-3 flex flex-col gap-3">
       <div className="flex items-center justify-between">
-        <p className="text-sm font-semibold capitalize">Edit {node.type === "message_response" ? "Message Response" : node.type}</p>
+        <p className="text-sm font-semibold capitalize">Edit {nodeTitle(node.type)}</p>
         <Button variant="ghost" size="icon" className="h-6 w-6" onClick={onClose}><X className="h-3.5 w-3.5" /></Button>
       </div>
 
@@ -222,6 +235,21 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
                   </p>
                 )}
               </div>
+              {(adsByAdSet?.[(data.ad_set_row_id as string) || ""] || []).map((ad, _, all) => (
+                <div key={ad.id} className="space-y-1">
+                  {all.length > 1 && <p className="text-[11px] text-muted-foreground truncate">{ad.name}</p>}
+                  <div className="flex flex-wrap gap-1.5">
+                    {ad.lead_form_id && (
+                      <Button type="button" variant="outline" size="sm" className="h-7 text-[11px] px-2" onClick={() => onFetchLeads?.(ad)}>
+                        <FileText className="h-3 w-3 mr-1" /> Fetch leads
+                      </Button>
+                    )}
+                    <Button type="button" variant="outline" size="sm" className="h-7 text-[11px] px-2" onClick={() => onViewPerformance?.(ad)}>
+                      <BarChart3 className="h-3 w-3 mr-1" /> View Performance
+                    </Button>
+                  </div>
+                </div>
+              ))}
               <p className="text-[11px] text-muted-foreground">
                 Each contact reaching this step is pushed into a Meta Custom Audience linked to this ad set, hashed and uploaded automatically — the audience grows live as the journey runs.
               </p>
@@ -406,7 +434,7 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
         )}
 
         {node.type === "message_response" && (() => {
-          const templateOptions = nodes.filter(isTemplateStep);
+          const templateOptions = nodes.filter((n) => isTemplateStep(n));
           const targetId = data.target_node_id as string | undefined;
           const targetExists = !!targetId && nodes.some((n) => n.id === targetId);
           const condition = (data.condition as string) || "read";
@@ -503,6 +531,85 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
           );
         })()}
 
+        {node.type === "ad_response" && (() => {
+          const adOptions = nodes.filter((n) => n.type === "meta_ad");
+          const targetId = data.target_node_id as string | undefined;
+          const targetExists = !!targetId && nodes.some((n) => n.id === targetId);
+          const condition = (data.condition as string) || "submitted_lead";
+          const waitValue = Number(data.wait_value ?? 0);
+          const waitUnit = (data.wait_unit as string) || "hours";
+          const counts = liveCounts?.[node.id];
+          return (
+            <div className="space-y-3">
+              {adOptions.length === 0 && (
+                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-md p-2">
+                  Add a Meta Ad node before this one so there's something to evaluate.
+                </p>
+              )}
+              <div>
+                <Label className="text-xs">Evaluate Meta Ad</Label>
+                <Select
+                  value={targetExists ? targetId : ""}
+                  onValueChange={(v) => {
+                    const target = nodes.find((n) => n.id === v);
+                    onChange(node.id, { ...data, target_node_id: v, target_node_label: target ? templateLabel(target, "meta_ad") : undefined });
+                  }}
+                >
+                  <SelectTrigger className="h-9"><SelectValue placeholder="Select a Meta Ad node" /></SelectTrigger>
+                  <SelectContent>
+                    {adOptions.map((n) => <SelectItem key={n.id} value={n.id}>{templateLabel(n, "meta_ad")}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div>
+                <Label className="text-xs">Condition</Label>
+                <Select value={condition} onValueChange={(v) => onChange(node.id, { ...data, condition: v })}>
+                  <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {AD_RESPONSE_CONDITIONS.map((c) => <SelectItem key={c.value} value={c.value}>{c.label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+                <p className="text-[11px] text-muted-foreground mt-1">Matches the phone or email on the ad's lead form against this contact. The ad needs a lead form; if Meta cannot be read, contacts wait here.</p>
+              </div>
+              <div>
+                <Label className="text-xs">Wait Period</Label>
+                <div className="flex flex-wrap gap-1 mt-1">
+                  {WAIT_PRESETS.map((p) => (
+                    <Button key={p.label} type="button" size="sm" variant="outline" className="h-7 text-[11px] px-2"
+                      onClick={() => onChange(node.id, { ...data, wait_value: p.value, wait_unit: p.unit })}>
+                      {p.label}
+                    </Button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-2 mt-2">
+                  <Input type="number" min={0} className="h-9" value={waitValue}
+                    onChange={(e) => onChange(node.id, { ...data, wait_value: Number(e.target.value) || 0 })} />
+                  <Select value={waitUnit} onValueChange={(v) => onChange(node.id, { ...data, wait_unit: v })}>
+                    <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="minutes">Minutes</SelectItem>
+                      <SelectItem value="hours">Hours</SelectItem>
+                      <SelectItem value="days">Days</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <p className="text-[11px] text-muted-foreground mt-1">Counted from when the contact was added to the ad's audience.</p>
+              </div>
+              {condition === "submitted_lead" && (
+                <div className="flex items-start gap-2">
+                  <Checkbox id="ad-early-exit" checked={!!data.early_exit} onCheckedChange={(checked) => onChange(node.id, { ...data, early_exit: !!checked })} />
+                  <Label htmlFor="ad-early-exit" className="text-[11px] font-normal text-muted-foreground leading-tight">
+                    Keep checking until the wait ends — contacts move to Yes as soon as a lead is found; the rest move to No when the wait ends.
+                  </Label>
+                </div>
+              )}
+              {counts && (
+                <p className="text-[11px] text-muted-foreground">Live: <span className="text-green-600 font-medium">{counts.yes} Yes</span> · <span className="text-red-600 font-medium">{counts.no} No</span></p>
+              )}
+            </div>
+          );
+        })()}
+
         {node.type === "exit" && (
           <p className="text-xs text-muted-foreground">Ends the journey for retailers who reach this node.</p>
         )}
@@ -518,7 +625,7 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
             </AlertDialogTrigger>
             <AlertDialogContent>
               <AlertDialogHeader>
-                <AlertDialogTitle className="capitalize">Delete {node.type === "message_response" ? "Message Response" : node.type} node?</AlertDialogTitle>
+                <AlertDialogTitle className="capitalize">Delete {nodeTitle(node.type)} node?</AlertDialogTitle>
                 <AlertDialogDescription>This removes the node and any connections to/from it. This can't be undone.</AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>

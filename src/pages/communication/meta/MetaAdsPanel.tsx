@@ -15,7 +15,10 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { AdMediaPicker } from "@/components/communication/meta/AdMediaPicker";
 import { type AdMedia, normalizeMedia } from "@/lib/adMedia";
-import { Plus, MoreHorizontal, Play, Pause, Trash2, Megaphone, Pencil, X, Loader2, RefreshCw } from "lucide-react";
+import { Plus, MoreHorizontal, Play, Pause, Trash2, Megaphone, Pencil, X, Loader2, RefreshCw, BarChart3, FileText } from "lucide-react";
+import { ViewLeadsDialog, type ViewLeadsAd } from "@/components/communication/meta/ViewLeadsDialog";
+import { ViewPerformanceDialog } from "@/components/communication/meta/ViewPerformanceDialog";
+import { useMetaApiFeatures } from "@/hooks/useMetaApiFeatures";
 import { toast } from "sonner";
 import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { LeadFormDialog } from "@/components/communication/meta/LeadFormDialog";
@@ -63,6 +66,9 @@ export default function MetaAdsPanel({ adAccountRowId }: { adAccountRowId?: stri
   const [campaignFilter, setCampaignFilter] = useState<string>("all");
   const [adSetFilter, setAdSetFilter] = useState<string>("all");
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const metaFeatures = useMetaApiFeatures();
+  const [leadsAd, setLeadsAd] = useState<ViewLeadsAd | null>(null);
+  const [performanceAd, setPerformanceAd] = useState<ViewLeadsAd | null>(null);
 
   const invoke = async (action: string, extra: Record<string, unknown> = {}) => {
     const { data, error } = await supabase.functions.invoke("meta-api", { body: { action, ...extra } });
@@ -319,6 +325,16 @@ export default function MetaAdsPanel({ adAccountRowId }: { adAccountRowId?: stri
                               <Pause className="h-3.5 w-3.5 mr-2" /> Pause
                             </DropdownMenuItem>
                           )}
+                          {metaFeatures.has("sync_leads") && a.meta_ad_id && a.creative?.lead_form_id && (
+                            <DropdownMenuItem onClick={() => setLeadsAd({ id: a.id, name: a.name, meta_ad_id: a.meta_ad_id, lead_form_id: a.creative?.lead_form_id ?? null })}>
+                              <FileText className="h-3.5 w-3.5 mr-2" /> Fetch leads
+                            </DropdownMenuItem>
+                          )}
+                          {metaFeatures.has("ad_insights") && a.meta_ad_id && (
+                            <DropdownMenuItem onClick={() => setPerformanceAd({ id: a.id, name: a.name, meta_ad_id: a.meta_ad_id, lead_form_id: a.creative?.lead_form_id ?? null })}>
+                              <BarChart3 className="h-3.5 w-3.5 mr-2" /> View Performance
+                            </DropdownMenuItem>
+                          )}
                           <DropdownMenuSeparator />
                           <DropdownMenuItem className="text-destructive" onClick={() => setDeleteTarget({ id: a.id, name: a.name })}>
                             <Trash2 className="h-3.5 w-3.5 mr-2" /> Delete
@@ -516,6 +532,9 @@ export default function MetaAdsPanel({ adAccountRowId }: { adAccountRowId?: stri
           setForm((f) => ({ ...f, lead_form_id: created.external_id || created.id }));
         }}
       />
+
+      <ViewLeadsDialog ad={leadsAd} onOpenChange={(open) => !open && setLeadsAd(null)} />
+      <ViewPerformanceDialog ad={performanceAd} onOpenChange={(open) => !open && setPerformanceAd(null)} />
 
       <DeleteConfirmDialog
         open={!!deleteTarget}

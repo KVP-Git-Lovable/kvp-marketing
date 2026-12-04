@@ -17,11 +17,13 @@ export interface GraphEdge {
   sourceHandle?: string | null;
 }
 
-export function isTemplateStep(node: GraphNode | undefined | null): boolean {
-  return !!node && node.type === "message";
+/** `nodeType` is the kind of step being looked back at: a message, or a Meta Ad for Ad Response. */
+export function isTemplateStep(node: GraphNode | undefined | null, nodeType = "message"): boolean {
+  return !!node && node.type === nodeType;
 }
 
-export function templateLabel(node: GraphNode): string {
+export function templateLabel(node: GraphNode, nodeType = "message"): string {
+  if (nodeType === "meta_ad") return (node.data?.ad_set_name as string) || "Meta Ad";
   return (node.data?.template_name as string) || "WhatsApp Message";
 }
 
@@ -29,6 +31,7 @@ export function findUpstreamTemplate(
   nodeId: string,
   nodes: GraphNode[],
   edges: GraphEdge[],
+  nodeType = "message",
 ): GraphNode | null {
   const byId = new Map(nodes.map((n) => [n.id, n]));
   const visited = new Set<string>([nodeId]);
@@ -40,7 +43,7 @@ export function findUpstreamTemplate(
       if (visited.has(edge.source)) continue;
       visited.add(edge.source);
       const node = byId.get(edge.source);
-      if (isTemplateStep(node)) return node!;
+      if (isTemplateStep(node, nodeType)) return node!;
       queue.push(edge.source);
     }
   }
@@ -52,16 +55,17 @@ export function effectiveResponseTarget(
   nodes: GraphNode[],
   edges: GraphEdge[],
   allowSingle = true,
+  nodeType = "message",
 ): { target: GraphNode; auto: boolean } | null {
   const savedId = node.data?.target_node_id as string | undefined;
   if (savedId) {
     const saved = nodes.find((n) => n.id === savedId);
     if (saved) return { target: saved, auto: false };
   }
-  const upstream = findUpstreamTemplate(node.id, nodes, edges);
+  const upstream = findUpstreamTemplate(node.id, nodes, edges, nodeType);
   if (upstream) return { target: upstream, auto: true };
   if (allowSingle) {
-    const templateNodes = nodes.filter(isTemplateStep);
+    const templateNodes = nodes.filter((n) => isTemplateStep(n, nodeType));
     if (templateNodes.length === 1) return { target: templateNodes[0], auto: true };
   }
   return null;

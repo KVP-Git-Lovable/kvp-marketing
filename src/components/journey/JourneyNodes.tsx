@@ -1,8 +1,10 @@
 import { Handle, Position, useStore, type NodeProps } from "@xyflow/react";
 import { isMarketingSegment } from "@/lib/marketingSegments";
-import { UserPlus, MessageSquare, Clock, GitBranch, Flag, MessageCircle, Eye, Megaphone } from "lucide-react";
+import { UserCheck, UserPlus, MessageSquare, Clock, GitBranch, Flag, MessageCircle, Eye, Megaphone } from "lucide-react";
 
 const CONDITION_LABELS: Record<string, string> = {
+  submitted_lead: "Submitted a lead",
+  not_submitted_lead: "Did not submit a lead",
   sent: "Sent",
   not_sent: "Not Sent",
   delivered: "Delivered",
@@ -138,6 +140,43 @@ export function MessageResponseNode({ id, data, selected }: NodeProps) {
   );
 }
 
+export function AdResponseNode({ id, data, selected }: NodeProps) {
+  const d = data as { target_node_label?: string; condition?: string; wait_value?: number; wait_unit?: string; live?: { yes: number; no: number } | null };
+  const connected = useStore((s) => {
+    let yes = false, no = false;
+    for (const e of s.edges) {
+      if (e.source !== id) continue;
+      if (e.sourceHandle === "yes") yes = true;
+      else if (e.sourceHandle === "no") no = true;
+    }
+    return `${yes},${no}`;
+  });
+  const [yes, no] = connected.split(",").map((v) => v === "true");
+  const waitValue = Number(d.wait_value ?? 0);
+  return (
+    <div className={`${base} border-cyan-400 min-w-[200px] ${selected ? "ring-2 ring-cyan-400" : ""}`}>
+      <Handle type="target" position={Position.Top} />
+      <div className="flex items-center gap-1.5 font-medium text-cyan-700 dark:text-cyan-400">
+        <UserCheck className="h-3.5 w-3.5" /> Ad Response
+      </div>
+      <p className="text-muted-foreground mt-1 truncate">{d.target_node_label || "No Meta Ad selected"}</p>
+      <p className="text-muted-foreground mt-0.5">If <span className="font-medium">{CONDITION_LABELS[d.condition || "submitted_lead"]}</span> · {waitValue === 0 ? "Immediately" : `Wait ${waitValue} ${d.wait_unit || "hours"}`}</p>
+      <div className="flex justify-between mt-1.5 text-[10px]">
+        <span className="text-red-600 font-medium inline-flex items-center gap-1" title={no ? undefined : "Not connected — contacts finish here"}>
+          {!no && <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-500" />}
+          No{d.live && <span className="rounded bg-red-100 px-1 text-red-700">{d.live.no}</span>}
+        </span>
+        <span className="text-green-600 font-medium inline-flex items-center gap-1" title={yes ? undefined : "Not connected — contacts finish here"}>
+          Yes{d.live && <span className="rounded bg-green-100 px-1 text-green-700">{d.live.yes}</span>}
+          {!yes && <span className="inline-block h-1.5 w-1.5 rounded-full bg-amber-500" />}
+        </span>
+      </div>
+      <Handle type="source" position={Position.Bottom} id="no" style={{ left: "25%" }} className="!bg-red-500" />
+      <Handle type="source" position={Position.Bottom} id="yes" style={{ left: "75%" }} className="!bg-green-500" />
+    </div>
+  );
+}
+
 export function MetaAdNode({ data, selected }: NodeProps) {
   const d = data as {
     ad_set_row_id?: string; ad_set_name?: string; campaign_name?: string; pushed_count?: number; audience_replace_confirmed?: boolean;
@@ -195,5 +234,6 @@ export const journeyNodeTypes = {
   decision: DecisionNode,
   message_response: MessageResponseNode,
   meta_ad: MetaAdNode,
+  ad_response: AdResponseNode,
   exit: ExitNode,
 };

@@ -329,6 +329,12 @@ serve(async (req) => {
 
     const body = req.method === 'POST' ? await req.json() : {};
     const action = body.action || new URL(req.url).searchParams.get('action') || 'status';
+    // Lets the screens offer only what this deployed version can do.
+    if (action === 'features') {
+      return new Response(JSON.stringify({ meta_features: ['sync_leads', 'ad_insights', 'audience_list_view'] }), {
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
 
     const { data: connection } = await supabase
       .from('meta_connections')

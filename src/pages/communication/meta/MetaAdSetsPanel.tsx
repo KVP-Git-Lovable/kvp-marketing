@@ -1,3 +1,4 @@
+import { useMetaApiFeatures } from "@/hooks/useMetaApiFeatures";
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { supabase } from "@/integrations/supabase/client";
@@ -20,7 +21,8 @@ import { invokeMetaApi, invokeMetaApiRaw } from "@/lib/metaInvoke";
 import { DeleteConfirmDialog } from "@/components/DeleteConfirmDialog";
 import { goalsForObjective, needsPixel, isInstantFormGoal, CONVERSION_EVENTS_BY_OBJECTIVE } from "../../../../supabase/functions/_shared/metaAdSetGoals";
 
-interface CustomAudience { id: string; name: string; status: string; row_count: number }
+// source_list_view_id is absent until docs/lead-management-port.sql has been run.
+interface CustomAudience { id: string; name: string; status: string; row_count: number; source_list_view_id?: string | null }
 
 interface AdSet {
   id: string; name: string; status: string; optimization_goal: string | null; billing_event: string | null;
@@ -86,10 +88,26 @@ export default function MetaAdSetsPanel({ adAccountId, adAccountRowId }: { adAcc
   const { data: audiences = [], refetch: refetchAudiences, isFetching: refreshingAudiences } = useQuery({
     queryKey: ["meta-custom-audiences"],
     queryFn: async () => {
-      const { data, error } = await supabase.from("meta_custom_audiences").select("id, name, status, row_count").order("created_at", { ascending: false });
+      const { data, error } = await supabase.from("meta_custom_audiences").select("*").order("created_at", { ascending: false });
       if (error) throw error;
-      return data as CustomAudience[];
+      return data as unknown as CustomAudience[];
     },
+  });
+
+  // Meta never returns who is in an audience, so the List View it came from is recorded here.
+  const canLinkListView = useMetaApiFeatures().has("audience_list_view");
+  const { data: listViews = [] } = useQuery({
+    queryKey: ["marketing-list-views-for-audience-link"],
+    queryFn: async () => {
+      const { data, error } = await supabase.from("marketing_contact_list_views").select("id, name").order("name");
+      if (error) throw error;
+      return data as Array<{ id: string; name: string }>;
+    },
+  });
+  const linkListView = useMutation({
+    mutationFn: (vars: { audience_row_id: string; list_view_id: string | null }) => invokeMetaApi("update_custom_audience_source_list_view", vars),
+    onSuccess: () => { refetchAudiences(); toast.success("Audience's linked List View updated"); },
+    onError: (e: Error) => toast.error(e.message),
   });
 
   const invoke = invokeMetaApi;
@@ -227,6 +245,8 @@ export default function MetaAdSetsPanel({ adAccountId, adAccountRowId }: { adAcc
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  const selectedAudience = audiences.find((a) => a.id === form.custom_audience_row_id);
 
   return (
     <div className="space-y-4">
@@ -535,6 +555,21 @@ export default function MetaAdSetsPanel({ adAccountId, adAccountRowId }: { adAcc
                   <Button type="button" variant="outline" size="sm" className="shrink-0" onClick={() => setShowAudienceUpload(true)}>
                     <Upload className="h-3.5 w-3.5 mr-1.5" /> Upload new list
                   </Button>
+                </div>
+              )}
+              {form.audienceType === "custom" && canLinkListView && selectedAudience && selectedAudience.source_list_view_id !== undefined && (
+                <div className="flex items-center gap-2 mt-2">
+                  <Label className="text-[11px] text-muted-foreground shrink-0">Linked List View (for lead tracking)</Label>
+                  <Select
+                    value={selectedAudience.source_list_view_id || "__none__"}
+                    onValueChange={(v) => linkListView.mutate({ audience_row_id: selectedAudience.id, list_view_id: v === "__none__" ? null : v })}
+                  >
+                    <SelectTrigger className="h-8 flex-1 text-xs"><SelectValue placeholder="Not linked" /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__none__">Not linked</SelectItem>
+                      {listViews.map((lv) => <SelectItem key={lv.id} value={lv.id}>{lv.name}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
                 </div>
               )}
             </div>

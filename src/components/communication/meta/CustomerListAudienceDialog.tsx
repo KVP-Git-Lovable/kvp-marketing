@@ -1,5 +1,7 @@
 import { useRef, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useMetaApiFeatures } from "@/hooks/useMetaApiFeatures";
 import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,6 +29,17 @@ export function CustomerListAudienceDialog({ open, onOpenChange, adAccountId, on
   const [summary, setSummary] = useState<AudienceSummary | null>(null);
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
+  const [sourceListViewId, setSourceListViewId] = useState("");
+  const canLinkListView = useMetaApiFeatures().has("audience_list_view");
+  const { data: listViews = [] } = useQuery({
+    queryKey: ["marketing-list-views-for-audience-link"],
+    enabled: open,
+    queryFn: async () => {
+      const { data, error } = await supabase.from("marketing_contact_list_views").select("id, name").order("name");
+      if (error) throw error;
+      return data as Array<{ id: string; name: string }>;
+    },
+  });
   const [parsing, setParsing] = useState(false);
   const [failure, setFailure] = useState<{ message: string; termsUrl?: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -34,6 +47,7 @@ export function CustomerListAudienceDialog({ open, onOpenChange, adAccountId, on
   const reset = () => {
     setFileName(""); setRows([]); setSummary(null); setName(""); setDescription("");
     setFailure(null);
+    setSourceListViewId("");
   };
 
   const handleFile = async (file: File) => {
@@ -64,6 +78,7 @@ export function CustomerListAudienceDialog({ open, onOpenChange, adAccountId, on
           ad_account_id: adAccountId, origin: "file", origin_ref: fileName,
           invalid_count: summary?.invalid || 0, duplicate_count: summary?.duplicates || 0,
           rows: payloadRows,
+          source_list_view_id: sourceListViewId || undefined,
         },
       });
       const issue = await readMetaFailure(data, error);
@@ -75,6 +90,7 @@ export function CustomerListAudienceDialog({ open, onOpenChange, adAccountId, on
     },
     onSuccess: (data) => {
       toast.success("Customer list uploaded — Meta usually takes a few hours to finish matching it");
+      if (data.list_view_warning) toast.warning(data.list_view_warning);
       onCreated(data.audience);
       reset();
       onOpenChange(false);
@@ -146,6 +162,19 @@ export function CustomerListAudienceDialog({ open, onOpenChange, adAccountId, on
             <Label className="text-xs">Description (optional)</Label>
             <Textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
           </div>
+          {canLinkListView && (
+            <div>
+              <Label className="text-xs">Link to a List View (optional)</Label>
+              <Select value={sourceListViewId || "__none__"} onValueChange={(v) => setSourceListViewId(v === "__none__" ? "" : v)}>
+                <SelectTrigger><SelectValue placeholder="Not linked" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">Not linked</SelectItem>
+                  {listViews.map((lv) => <SelectItem key={lv.id} value={lv.id}>{lv.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+              <p className="text-[11px] text-muted-foreground mt-1">If this file came from a saved List View, link it so those leads show this audience's campaigns on View Lead.</p>
+            </div>
+          )}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>

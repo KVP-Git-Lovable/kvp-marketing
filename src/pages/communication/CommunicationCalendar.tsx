@@ -5,13 +5,14 @@ import { supabase } from "@/integrations/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { ChevronLeft, ChevronRight, MessageCircle, Workflow } from "lucide-react";
+import { ChevronLeft, ChevronRight, Facebook, MessageCircle, Workflow } from "lucide-react";
 import {
   startOfMonth, endOfMonth, startOfWeek, endOfWeek, eachDayOfInterval,
   isSameMonth, isSameDay, format, addMonths, subMonths, addDays, addWeeks,
 } from "date-fns";
 import { cn } from "@/lib/utils";
 import { isMarketingSegment } from "@/lib/marketingSegments";
+import { useActiveMetaCampaignsByDay } from "@/hooks/useActiveMetaCampaignsByDay";
 
 interface Schedule { schedule_type: string; start_at: string | null; next_run_at: string | null }
 interface Journey {
@@ -64,6 +65,7 @@ export default function CommunicationCalendar() {
   const gridStart = startOfWeek(startOfMonth(month));
   const gridEnd = endOfWeek(endOfMonth(month));
   const days = eachDayOfInterval({ start: gridStart, end: gridEnd });
+  const { data: campaignDays } = useActiveMetaCampaignsByDay(days);
 
   const entriesByDay = new Map<string, CalendarEntry[]>();
   const unscheduled: Journey[] = [];
@@ -98,7 +100,7 @@ export default function CommunicationCalendar() {
         const table = isMarketingSegment(e.segmentType) ? "marketing_journey_enrollments" : "journey_enrollments";
         const { count } = await supabase.from(table).select("id", { count: "exact", head: true }).eq("journey_id", e.journeyId);
         const { data: lastLog } = await supabase
-          .from("journey_message_log").select("status, created_at").eq("journey_id", e.journeyId)
+          .from("journey_message_log").select("status, created_at").eq("journey_id", e.journeyId).eq("channel", "whatsapp")
           .order("created_at", { ascending: false }).limit(1).maybeSingle();
         return { ...e, enrolledCount: count || 0, lastStatus: lastLog?.status || null };
       }));
@@ -126,6 +128,7 @@ export default function CommunicationCalendar() {
         {days.map((day) => {
           const key = format(day, "yyyy-MM-dd");
           const entries = entriesByDay.get(key) || [];
+          const adCampaigns = campaignDays?.get(key) || [];
           const inMonth = isSameMonth(day, month);
           const selected = selectedDay && isSameDay(day, selectedDay);
           return (
@@ -146,6 +149,13 @@ export default function CommunicationCalendar() {
                 </div>
               ))}
               {entries.length > 2 && <div className="text-muted-foreground mt-0.5">+{entries.length - 2} more</div>}
+              {adCampaigns.slice(0, 2).map((c) => (
+                <div key={c.id} className="mt-1 flex items-center gap-1 rounded bg-blue-500/10 text-blue-600 px-1 py-0.5 truncate">
+                  <Facebook className="h-2.5 w-2.5 shrink-0" />
+                  <span className="truncate">{c.name}</span>
+                </div>
+              ))}
+              {adCampaigns.length > 2 && <div className="text-blue-600 mt-0.5">+{adCampaigns.length - 2} more ads</div>}
             </button>
           );
         })}
@@ -155,6 +165,11 @@ export default function CommunicationCalendar() {
         <Card>
           <CardContent className="p-4 space-y-3">
             <p className="text-sm font-medium">{format(selectedDay, "EEEE, MMMM d, yyyy")}</p>
+            {(campaignDays?.get(format(selectedDay, "yyyy-MM-dd")) || []).map((c) => (
+              <div key={c.id} className="flex items-center gap-1.5 rounded-md border p-2 text-sm">
+                <Facebook className="h-3.5 w-3.5 text-blue-600 shrink-0" /> {c.name} <span className="text-xs text-muted-foreground">active Meta campaign</span>
+              </div>
+            ))}
             {(dayDetail || []).length === 0 ? (
               <p className="text-sm text-muted-foreground">No active journeys run this day.</p>
             ) : (
