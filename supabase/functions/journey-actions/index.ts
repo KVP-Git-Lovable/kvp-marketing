@@ -3,6 +3,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { adScheduleModeOf, resolveAdSchedule } from "../_shared/meta-ad-schedule.ts";
 import { adBudgetModeOf, resolveAdBudget } from "../_shared/meta-ad-budget.ts";
 import { matchingInstLeadIds } from "../_shared/agentic-marketing-lead-fields.ts";
+import { entryBranches, listViewMemberContactIds } from "../_shared/journey-engine.ts";
 
 const JOURNEY_OBJECTIVES = new Set(['lead_generation', 'engagement', 'awareness', 'conversion', 're_engagement', 'event_promotion']);
 
@@ -142,7 +143,7 @@ const corsHeaders = {
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
   // Visible on every response (even a 401) so a deploy can be verified without a login.
-  'X-Journeys-Build': 'meta-ad-budget-2026-11-17',
+  'X-Journeys-Build': 'lead-port-2026-12-04',
 };
 
 // Journey CRUD + control, targeting this project's own `retailers` table as
@@ -210,12 +211,17 @@ async function resolveMarketingListView(supabase: any, listViewId: string): Prom
   if (error) throw error;
   return { databaseType: data.database_type, filters: Array.isArray(data.filters) ? data.filters : [] };
 }
-async function matchingMarketingContactIds(supabase: any, databaseType: string, filters: MarketingFilterRow[]): Promise<string[]> {
+async function matchingMarketingContactIds(supabase: any, databaseType: string, filters: MarketingFilterRow[], listViewId?: string): Promise<string[]> {
   let query = supabase.from('marketing_contacts').select('id').eq('database_type', databaseType).not('phone', 'is', null);
   query = applyMarketingFilters(query, filters);
   const { data, error } = await query;
   if (error) throw error;
-  return (data || []).map((r: { id: string }) => r.id);
+  const ids = new Set<string>((data || []).map((r: { id: string }) => r.id));
+  // A List View also holds the contacts added to it by hand, whatever its filters say.
+  if (listViewId) {
+    for (const id of await listViewMemberContactIds(supabase, listViewId, databaseType)) ids.add(id);
+  }
+  return Array.from(ids);
 }
 
 // Graph canvas helpers (nodes/edges format). `steps[]` journeys (legacy,
@@ -350,6 +356,13 @@ serve(async (req) => {
       const body = await req.json();
       const action = body.action || 'create';
 
+      // Lets the screens offer only what the deployed engine can actually run.
+      if (action === 'features') {
+        return new Response(JSON.stringify({ engine_features: ['sent_conditions', 'skip_audience_push', 'entry_side_ads', 'ad_response'] }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
       if (action === 'create') {
         const { name, filters, steps, nodes, edges, segment_type, list_view_id } = body;
         const hasGraph = Array.isArray(nodes) && nodes.length > 0;
@@ -440,7 +453,7 @@ serve(async (req) => {
             return new Response(JSON.stringify({ count: 0 }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
           }
           const { databaseType, filters: lvFilters } = await resolveMarketingListView(supabase, list_view_id);
-          const ids = await matchingMarketingContactIds(supabase, databaseType, lvFilters);
+          const ids = await matchingMarketingContactIds(supabase, databaseType, lvFilters, list_view_id);
           return new Response(JSON.stringify({ count: ids.length }), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
         }
         if (segment_type === INST_LEADS_SEGMENT_TYPE) {
@@ -507,9 +520,10 @@ serve(async (req) => {
           const metaAdNodesToCheck = nodes.filter((n: any) => n.type === 'meta_ad' && n.data?.ad_set_row_id);
           if (metaAdNodesToCheck.length > 0) {
             const { data: existingLinks } = await supabase.from('journey_meta_ad_links')
-              .select('node_id').eq('journey_id', journey_id);
-            const linkedNodeIds = new Set((existingLinks || []).map((l: any) => l.node_id));
-            const unconfirmed = metaAdNodesToCheck.filter((n: any) => !linkedNodeIds.has(n.id) && n.data?.audience_replace_confirmed !== true);
+              .select('node_id, meta_custom_audience_row_id').eq('journey_id', journey_id);
+            // A link without an audience was made while pushing was switched off; the audience is still to be replaced.
+            const linkedNodeIds = new Set((existingLinks || []).filter((l: any) => l.meta_custom_audience_row_id).map((l: any) => l.node_id));
+            const unconfirmed = metaAdNodesToCheck.filter((n: any) => !n.data?.skip_audience_push && !linkedNodeIds.has(n.id) && n.data?.audience_replace_confirmed !== true);
             if (unconfirmed.length > 0) {
               const names = unconfirmed.map((n: any) => n.data?.ad_set_name || 'Meta Ad').join(', ');
               return new Response(JSON.stringify({ error: `Confirm the audience-replacement checkbox on the Meta Ad node(s) before activating: ${names}.` }), {
@@ -522,8 +536,7 @@ serve(async (req) => {
         let startNodeId: string | null = null;
         let startFireAt = new Date().toISOString();
         if (isGraph) {
-          const entry = nodes.find((n: any) => n.type === 'entry');
-          startNodeId = entry ? findNextNodeId(entry.id, edges) : null;
+          startNodeId = entryBranches(nodes, edges).start;
           startFireAt = nextFireAtForNode(startNodeId, nodes);
         } else {
           startNodeId = steps[0].id;
@@ -547,7 +560,7 @@ serve(async (req) => {
             });
           }
           const { databaseType, filters: lvFilters } = await resolveMarketingListView(supabase, listViewId);
-          candidateIds = await matchingMarketingContactIds(supabase, databaseType, lvFilters);
+          candidateIds = await matchingMarketingContactIds(supabase, databaseType, lvFilters, listViewId);
         } else if (isInstLeadsJourney) {
           candidateIds = await matchingInstLeadIds(supabase, journey.filters?.conditions || []);
         } else {
@@ -577,6 +590,8 @@ serve(async (req) => {
           await supabase.from(enrollmentsTable).insert(rows);
         }
 
+        const metaWarnings: string[] = [];
+
         // Meta Ad nodes: create (idempotently) the Custom Audience each one feeds and
         // link it to the chosen Ad Set, before anyone can reach the node. Best-effort —
         // a Meta-side failure here must never block the journey from publishing; a node
@@ -584,6 +599,18 @@ serve(async (req) => {
         if (isGraph) {
           const metaAdNodes = nodes.filter((n: any) => n.type === 'meta_ad' && n.data?.ad_set_row_id);
           for (const node of metaAdNodes) {
+            // "Don't push contacts": leave the ad set's audience alone, but still link the step to the
+            // ad set so the journey's schedule, budget, pause and spend keep working.
+            if (node.data?.skip_audience_push) {
+              const { data: link } = await supabase.from('journey_meta_ad_links')
+                .select('id').eq('journey_id', journey_id).eq('node_id', node.id).maybeSingle();
+              if (!link) {
+                const { error: linkError } = await supabase.from('journey_meta_ad_links')
+                  .insert({ journey_id, node_id: node.id, meta_ad_set_row_id: node.data.ad_set_row_id });
+                if (linkError) metaWarnings.push(`${node.data?.ad_set_name || 'Meta Ad'}: pausing this journey will not pause the ad set (${linkError.message}).`);
+              }
+              continue;
+            }
             try {
               const resp = await fetch(`${supabaseUrl}/functions/v1/meta-api`, {
                 method: 'POST',
@@ -643,7 +670,9 @@ serve(async (req) => {
         return new Response(JSON.stringify({
           success: true, newly_enrolled: toEnroll.length,
           scheduled: isFutureStart, start_date: isFutureStart ? journey.start_date : null,
-          meta_ad_schedule: metaSchedule, meta_ad_sets_resumed: metaResumed,
+          meta_ad_schedule: metaSchedule, meta_ad_sets_resumed: metaResumed, meta_warnings: metaWarnings,
+          branch_warning: isGraph && entryBranches(nodes, edges).ignored.length > 0
+            ? 'Only one message path can start at Entry. The other steps connected directly to Entry will not run.' : null,
         }), {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });

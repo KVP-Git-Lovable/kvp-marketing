@@ -3,12 +3,16 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { decryptToken } from "../_shared/meta-crypto.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { matchingInstLeadIds } from "../_shared/agentic-marketing-lead-fields.ts";
+import {
+  EARLY_EXIT_CONDITIONS, claimEnrollment, entryBranches, isHandExclusion, lastPathStatus, listViewMemberContactIds,
+  readAll, sidePushCandidates, statusConditionMatches,
+} from "../_shared/journey-engine.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, x-cron-token',
   // Visible on every response (even a 401) so a deploy can be verified without a login.
-  'X-Journeys-Build': 'event-audience-2026-11-06',
+  'X-Journeys-Build': 'lead-port-2026-12-04',
 };
 
 const sha256 = (v: string) => createHash('sha256').update(v, 'utf8').digest();
@@ -94,7 +98,9 @@ serve(async (req) => {
       let query = supabase.from('marketing_contacts').select('id').eq('database_type', listView.database_type).not('phone', 'is', null);
       query = applyMarketingFilters(query, Array.isArray(listView.filters) ? listView.filters : []);
       const { data } = await query;
-      return (data || []).map((r: { id: string }) => r.id);
+      const ids = new Set<string>((data || []).map((r: { id: string }) => r.id));
+      for (const id of await listViewMemberContactIds(supabase, listViewId, listView.database_type)) ids.add(id);
+      return Array.from(ids);
     }
 
     // --- Campaign window sweeps (journeys.start_date / end_date). Run first so a
@@ -175,9 +181,7 @@ serve(async (req) => {
       let startNodeId: string | null = null;
       let startFireAt = new Date().toISOString();
       if (Array.isArray(schedNodes) && schedNodes.length > 0) {
-        const entry = schedNodes.find((n) => n.type === 'entry');
-        const edge = entry ? (canvasData.edges || []).find((e: any) => e.source === entry.id) : null;
-        startNodeId = edge?.target ?? null;
+        startNodeId = entryBranches(schedNodes, canvasData.edges || []).start;
         const startNode = startNodeId ? schedNodes.find((n) => n.id === startNodeId) : null;
         if (startNode?.type === 'delay') {
           const duration = Number(startNode.data?.duration) || 0;
@@ -373,7 +377,7 @@ serve(async (req) => {
     };
     const pushContactToMetaAudience = async (
       journeyId: string, nodeId: string, phone: string | null | undefined, email: string | null | undefined,
-    ): Promise<{ sendStatus: 'sent' | 'failed'; errorMessage: string | null }> => {
+    ): Promise<{ sendStatus: 'sent' | 'failed'; errorMessage: string | null; contactProblem?: boolean }> => {
       try {
         const { data: link } = await supabase.from('journey_meta_ad_links')
           .select('id, pushed_count, meta_custom_audience_row_id').eq('journey_id', journeyId).eq('node_id', nodeId).maybeSingle();
@@ -390,7 +394,7 @@ serve(async (req) => {
         const cleanPhone = String(phone ?? '').replace(/\D/g, '');
         const validPhone = cleanPhone && /^\d{8,15}$/.test(cleanPhone) ? cleanPhone : '';
         if (!validEmail && !validPhone) {
-          return { sendStatus: 'failed', errorMessage: 'Contact has no usable phone or email to push to Meta' };
+          return { sendStatus: 'failed', errorMessage: 'Contact has no usable phone or email to push to Meta', contactProblem: true };
         }
         const token = audience.connection_id ? await getMetaAccessToken(audience.connection_id) : null;
         if (!token) return { sendStatus: 'failed', errorMessage: 'Meta connection token unavailable' };
@@ -540,6 +544,7 @@ serve(async (req) => {
     };
 
     for (const enrollment of due || []) {
+      if (!(await claimEnrollment(supabase, 'journey_enrollments', enrollment))) continue;
       const canvasData = enrollment.journeys?.canvas_data || {};
       const nodes: Array<{ id: string; type: string; data?: any }> = canvasData.nodes;
       const isGraph = Array.isArray(nodes) && nodes.length > 0;
@@ -643,7 +648,7 @@ serve(async (req) => {
           const { data: alreadyPushed } = await supabase
             .from('journey_message_log').select('id').eq('enrollment_id', enrollment.id).eq('node_id', current.id).eq('status', 'sent').maybeSingle();
 
-          if (!alreadyPushed) {
+          if (!alreadyPushed && !current.data?.skip_audience_push) {
             const { data: retailer } = await supabase.from('retailers').select('phone, email').eq('id', enrollment.retailer_id).maybeSingle();
             const { sendStatus, errorMessage } = await pushContactToMetaAudience(enrollment.journey_id, current.id, retailer?.phone, retailer?.email);
             await supabase.from('journey_message_log').insert({
@@ -674,10 +679,10 @@ serve(async (req) => {
             await supabase.from('journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
           }
         } else if (current.type === 'decision') {
-          const { data: lastLog } = await supabase
-            .from('journey_message_log').select('status').eq('enrollment_id', enrollment.id)
-            .order('created_at', { ascending: false }).limit(1).maybeSingle();
-          const handle = lastLog?.status === 'sent' ? 'yes' : 'no';
+          const { data: recentLogs } = await supabase
+            .from('journey_message_log').select('status, node_id, channel').eq('enrollment_id', enrollment.id)
+            .order('created_at', { ascending: false }).limit(25);
+          const handle = lastPathStatus(recentLogs || [], entryBranches(nodes, edges).sideAds) === 'sent' ? 'yes' : 'no';
           const nextId = findNextNodeId(current.id, edges, handle);
           if (nextId) {
             await supabase.from('journey_enrollments').update({
@@ -690,7 +695,7 @@ serve(async (req) => {
         } else if (current.type === 'message_response') {
           const targetNodeId = resolveResponseTarget(current.id, current.data, nodes, edges);
           const condition: string = current.data?.condition || 'read';
-          const earlyExit = !!current.data?.early_exit && ['read', 'delivered', 'replied'].includes(condition);
+          const earlyExit = !!current.data?.early_exit && EARLY_EXIT_CONDITIONS.includes(condition);
           const waitValue = Number(current.data?.wait_value || 0);
           const waitUnit: string = current.data?.wait_unit || 'hours';
           const waitMs = waitUnit === 'minutes' ? waitValue * 60_000 : waitUnit === 'days' ? waitValue * 86_400_000 : waitValue * 3_600_000;
@@ -718,21 +723,13 @@ serve(async (req) => {
             }
             matched = condition === 'replied' ? replied : !replied;
           } else {
-            const status = targetLog?.status;
-            switch (condition) {
-              case 'delivered': matched = status === 'delivered' || status === 'read'; break;
-              case 'not_delivered': matched = !(status === 'delivered' || status === 'read'); break;
-              case 'read': matched = status === 'read'; break;
-              case 'not_read': matched = status !== 'read'; break;
-              case 'failed': case 'undelivered': matched = status === 'failed'; break;
-              default: matched = false;
-            }
+            matched = statusConditionMatches(condition, targetLog?.status);
           }
 
           if (!due && !(earlyExit && matched)) {
-            if (!earlyExit && waitMs > 0) {
-              await supabase.from('journey_enrollments').update({ next_fire_at: new Date(dueAtMs).toISOString() }).eq('id', enrollment.id);
-            }
+            // Not due yet: set when to look again, or hand the claim back if it is watching for an early answer.
+            const nextLook = !earlyExit && waitMs > 0 ? new Date(dueAtMs).toISOString() : enrollment.next_fire_at;
+            await supabase.from('journey_enrollments').update({ next_fire_at: nextLook }).eq('id', enrollment.id);
             continue;
           }
 
@@ -799,6 +796,7 @@ serve(async (req) => {
       const canvasData = enrollment.journeys?.canvas_data || {};
       const nodes: Array<{ id: string; type: string; data?: any }> = canvasData.nodes;
       if (!Array.isArray(nodes) || nodes.length === 0) continue;
+      if (!(await claimEnrollment(supabase, 'marketing_journey_enrollments', enrollment))) continue;
 
       const edges: Array<{ source: string; target: string; sourceHandle?: string | null }> = canvasData.edges || [];
       const current = nodes.find((n) => n.id === enrollment.current_node_id);
@@ -895,7 +893,7 @@ serve(async (req) => {
         const { data: alreadyPushed } = await supabase
           .from('journey_message_log').select('id').eq('enrollment_id', enrollment.id).eq('node_id', current.id).eq('status', 'sent').maybeSingle();
 
-        if (!alreadyPushed) {
+        if (!alreadyPushed && !current.data?.skip_audience_push) {
           const { data: contact } = await supabase.from('marketing_contacts').select('phone, email').eq('id', enrollment.contact_id).maybeSingle();
           const { sendStatus, errorMessage } = await pushContactToMetaAudience(enrollment.journey_id, current.id, contact?.phone, contact?.email);
           await supabase.from('journey_message_log').insert({
@@ -926,10 +924,10 @@ serve(async (req) => {
           await supabase.from('marketing_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
         }
       } else if (current.type === 'decision') {
-        const { data: lastLog } = await supabase
-          .from('journey_message_log').select('status').eq('enrollment_id', enrollment.id)
-          .order('created_at', { ascending: false }).limit(1).maybeSingle();
-        const handle = lastLog?.status === 'sent' ? 'yes' : 'no';
+        const { data: recentLogs } = await supabase
+          .from('journey_message_log').select('status, node_id, channel').eq('enrollment_id', enrollment.id)
+          .order('created_at', { ascending: false }).limit(25);
+        const handle = lastPathStatus(recentLogs || [], entryBranches(nodes, edges).sideAds) === 'sent' ? 'yes' : 'no';
         const nextId = findNextNodeId(current.id, edges, handle);
         if (nextId) {
           await supabase.from('marketing_journey_enrollments').update({
@@ -942,7 +940,7 @@ serve(async (req) => {
       } else if (current.type === 'message_response') {
         const targetNodeId = resolveResponseTarget(current.id, current.data, nodes, edges);
         const condition: string = current.data?.condition || 'read';
-        const earlyExit = !!current.data?.early_exit && ['read', 'delivered', 'replied'].includes(condition);
+        const earlyExit = !!current.data?.early_exit && EARLY_EXIT_CONDITIONS.includes(condition);
         const waitValue = Number(current.data?.wait_value || 0);
         const waitUnit: string = current.data?.wait_unit || 'hours';
         const waitMs = waitUnit === 'minutes' ? waitValue * 60_000 : waitUnit === 'days' ? waitValue * 86_400_000 : waitValue * 3_600_000;
@@ -970,21 +968,13 @@ serve(async (req) => {
           }
           matched = condition === 'replied' ? replied : !replied;
         } else {
-          const status = targetLog?.status;
-          switch (condition) {
-            case 'delivered': matched = status === 'delivered' || status === 'read'; break;
-            case 'not_delivered': matched = !(status === 'delivered' || status === 'read'); break;
-            case 'read': matched = status === 'read'; break;
-            case 'not_read': matched = status !== 'read'; break;
-            case 'failed': case 'undelivered': matched = status === 'failed'; break;
-            default: matched = false;
-          }
+          matched = statusConditionMatches(condition, targetLog?.status);
         }
 
         if (!dueNow && !(earlyExit && matched)) {
-          if (!earlyExit && waitMs > 0) {
-            await supabase.from('marketing_journey_enrollments').update({ next_fire_at: new Date(dueAtMs).toISOString() }).eq('id', enrollment.id);
-          }
+          // Not due yet: set when to look again, or hand the claim back if it is watching for an early answer.
+          const nextLook = !earlyExit && waitMs > 0 ? new Date(dueAtMs).toISOString() : enrollment.next_fire_at;
+          await supabase.from('marketing_journey_enrollments').update({ next_fire_at: nextLook }).eq('id', enrollment.id);
           continue;
         }
 
@@ -1011,6 +1001,7 @@ serve(async (req) => {
       const canvasData = enrollment.journeys?.canvas_data || {};
       const nodes: Array<{ id: string; type: string; data?: any }> = canvasData.nodes;
       if (!Array.isArray(nodes) || nodes.length === 0) continue;
+      if (!(await claimEnrollment(supabase, 'inst_leads_journey_enrollments', enrollment))) continue;
 
       const edges: Array<{ source: string; target: string; sourceHandle?: string | null }> = canvasData.edges || [];
       const current = nodes.find((n) => n.id === enrollment.current_node_id);
@@ -1085,7 +1076,7 @@ serve(async (req) => {
         const { data: alreadyPushed } = await supabase
           .from('journey_message_log').select('id').eq('enrollment_id', enrollment.id).eq('node_id', current.id).eq('status', 'sent').maybeSingle();
 
-        if (!alreadyPushed) {
+        if (!alreadyPushed && !current.data?.skip_audience_push) {
           const { data: lead } = await supabase.from('inst_leads').select('phone, email').eq('id', enrollment.lead_id).maybeSingle();
           const { sendStatus, errorMessage } = await pushContactToMetaAudience(enrollment.journey_id, current.id, lead?.phone, lead?.email);
           await supabase.from('journey_message_log').insert({
@@ -1114,10 +1105,10 @@ serve(async (req) => {
           await supabase.from('inst_leads_journey_enrollments').update({ status: 'completed' }).eq('id', enrollment.id);
         }
       } else if (current.type === 'decision') {
-        const { data: lastLog } = await supabase
-          .from('journey_message_log').select('status').eq('enrollment_id', enrollment.id)
-          .order('created_at', { ascending: false }).limit(1).maybeSingle();
-        const handle = lastLog?.status === 'sent' ? 'yes' : 'no';
+        const { data: recentLogs } = await supabase
+          .from('journey_message_log').select('status, node_id, channel').eq('enrollment_id', enrollment.id)
+          .order('created_at', { ascending: false }).limit(25);
+        const handle = lastPathStatus(recentLogs || [], entryBranches(nodes, edges).sideAds) === 'sent' ? 'yes' : 'no';
         const nextId = findNextNodeId(current.id, edges, handle);
         if (nextId) {
           await supabase.from('inst_leads_journey_enrollments').update({
@@ -1132,7 +1123,70 @@ serve(async (req) => {
       }
     }
 
-    return new Response(JSON.stringify({ swept: (due || []).length + (dueMarketing || []).length + (dueLeads || []).length, sent: processed, failed, schedules_fired: schedulesFired, campaigns_started: campaignsStarted, campaigns_completed: campaignsCompleted }), {
+    // Side Meta Ad steps: wired straight from Entry beside the message path (see entryBranches). Every
+    // enrolled contact is added to that ad's audience once, whatever point they have reached.
+    let sideAdded = 0;
+    {
+      let room = 200;
+      const { data: liveJourneys } = await supabase
+        .from('journeys').select('id, segment_type, canvas_data').eq('status', 'active').is('deleted_at', null).limit(500);
+      for (const journey of liveJourneys || []) {
+        if (room <= 0) break;
+        const nodes: Array<{ id: string; type: string; data?: any }> = journey.canvas_data?.nodes;
+        if (!Array.isArray(nodes)) continue;
+        const sideAds = entryBranches(nodes, journey.canvas_data?.edges || []).sideAds
+          .filter((id) => !nodes.find((n) => n.id === id)?.data?.skip_audience_push);
+        if (sideAds.length === 0) continue;
+        const isMarketing = MARKETING_SEGMENT_TYPES.has(journey.segment_type);
+        const isLeads = journey.segment_type === INST_LEADS_SEGMENT_TYPE;
+        const enrollmentsTable = isMarketing ? 'marketing_journey_enrollments' : isLeads ? 'inst_leads_journey_enrollments' : 'journey_enrollments';
+        const excludedTable = isMarketing ? 'marketing_journey_excluded_contacts' : isLeads ? 'inst_leads_journey_excluded_contacts' : 'journey_excluded_contacts';
+        const personTable = isMarketing ? 'marketing_contacts' : isLeads ? 'inst_leads' : 'retailers';
+        const key = isMarketing ? 'contact_id' : isLeads ? 'lead_id' : 'retailer_id';
+        try {
+          const enrolled = await readAll<any>((from, to) => supabase.from(enrollmentsTable)
+            .select(`id, status, current_node_id, ${key}`).eq('journey_id', journey.id).order('id').range(from, to));
+          if (enrolled.length === 0) continue;
+          const excluded = await readAll<any>((from, to) => supabase.from(excludedTable)
+            .select(`${key}, reason`).eq('journey_id', journey.id).order(key).range(from, to));
+          const handExcluded = new Set<string>(excluded.filter((x) => isHandExclusion(x.reason)).map((x) => x[key]));
+          for (const nodeId of sideAds) {
+            if (room <= 0) break;
+            // Until the audience exists (set up at publish), leave no record so these contacts are tried later.
+            const { data: link } = await supabase.from('journey_meta_ad_links')
+              .select('id, meta_custom_audience_row_id').eq('journey_id', journey.id).eq('node_id', nodeId).maybeSingle();
+            if (!link?.meta_custom_audience_row_id) continue;
+            const logged = await readAll<any>((from, to) => supabase.from('journey_message_log')
+              .select(key).eq('journey_id', journey.id).eq('node_id', nodeId).order('id').range(from, to));
+            const todo = sidePushCandidates(
+              enrolled.map((e) => ({ id: e.id, status: e.status, current_node_id: e.current_node_id, person: e[key] })),
+              nodeId, new Set<string>(logged.map((l) => l[key])), handExcluded,
+            ).slice(0, room);
+            for (const e of todo) {
+              const { data: person } = await supabase.from(personTable).select('phone, email').eq('id', e.person).maybeSingle();
+              const { sendStatus, errorMessage, contactProblem } = await pushContactToMetaAudience(journey.id, nodeId, person?.phone, person?.email);
+              if (sendStatus === 'failed' && !contactProblem) {
+                await supabase.from('journey_meta_ad_links').update({ last_error: errorMessage, updated_at: new Date().toISOString() }).eq('id', link.id);
+                failed++;
+                break;
+              }
+              const { error: logError } = await supabase.from('journey_message_log').insert({
+                journey_id: journey.id, enrollment_id: e.id, [key]: e.person, node_id: nodeId,
+                channel: 'meta_ad', status: sendStatus, error_message: errorMessage,
+              });
+              room--;
+              if (sendStatus === 'sent') sideAdded++; else failed++;
+              // Without a record the same people would be added again and again, so stop here.
+              if (logError) { console.error(`side ad ${nodeId}: could not record the push: ${logError.message}`); break; }
+            }
+          }
+        } catch (e) {
+          console.error(`side ad sweep failed for journey ${journey.id}:`, e instanceof Error ? e.message : e);
+        }
+      }
+    }
+
+    return new Response(JSON.stringify({ side_ad_added: sideAdded, swept: (due || []).length + (dueMarketing || []).length + (dueLeads || []).length, sent: processed, failed, schedules_fired: schedulesFired, campaigns_started: campaignsStarted, campaigns_completed: campaignsCompleted }), {
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   } catch (error) {

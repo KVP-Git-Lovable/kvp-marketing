@@ -70,6 +70,10 @@ $$;
 revoke all on function public.marketing_contacts_by_status(text[]) from public, anon;
 grant execute on function public.marketing_contacts_by_status(text[]) to authenticated, service_role;
 
+-- 6) A Meta Ad step with "Don't push contacts" is still linked to its ad set (for pause, budget and
+--    spend) without owning an audience.
+alter table public.journey_meta_ad_links alter column meta_custom_audience_row_id drop not null;
+
 commit;
 
 notify pgrst, 'reload schema';

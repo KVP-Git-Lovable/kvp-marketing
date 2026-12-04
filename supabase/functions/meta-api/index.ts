@@ -644,7 +644,7 @@ serve(async (req) => {
 
       const { data: existingLink } = await supabase.from('journey_meta_ad_links')
         .select('*').eq('journey_id', journey_id).eq('node_id', node_id).maybeSingle();
-      if (existingLink) return json({ success: true, link: existingLink, already_existed: true });
+      if (existingLink?.meta_custom_audience_row_id) return json({ success: true, link: existingLink, already_existed: true });
 
       const { data: adSet } = await supabase.from('meta_ad_sets').select('id, campaign_id').eq('id', ad_set_row_id).single();
       if (!adSet) return json({ error: 'Ad set not found' }, 404);
@@ -694,9 +694,12 @@ serve(async (req) => {
         return json({ error: `Audience created but could not be linked to the ad set: ${e instanceof Error ? e.message : String(e)}` }, 500);
       }
 
-      const { data: link, error: linkErr } = await supabase.from('journey_meta_ad_links').insert({
-        journey_id, node_id, meta_ad_set_row_id: ad_set_row_id, meta_custom_audience_row_id: audienceRow.id,
-      }).select().single();
+      // An existing link without an audience (pushing was switched off earlier) is completed in place.
+      const linkFields = { journey_id, node_id, meta_ad_set_row_id: ad_set_row_id, meta_custom_audience_row_id: audienceRow.id };
+      const { data: link, error: linkErr } = await (existingLink
+        ? supabase.from('journey_meta_ad_links').update({ ...linkFields, updated_at: new Date().toISOString() }).eq('id', existingLink.id)
+        : supabase.from('journey_meta_ad_links').insert(linkFields)
+      ).select().single();
       if (linkErr) return json({ error: `Audience created and linked, but recording it failed: ${linkErr.message}` }, 500);
 
       return json({ success: true, link }, 201);
