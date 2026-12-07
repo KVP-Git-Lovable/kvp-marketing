@@ -25,6 +25,7 @@ interface WhatsAppTemplate {
   twilio_media_is_variable: boolean | null;
   twilio_required_variables: string[] | null;
   twilio_synced_at: string | null;
+  twilio_content_types?: Record<string, any> | null;
   updated_at: string;
 }
 
@@ -159,6 +160,32 @@ export default function WhatsAppTemplateDetails({ templateId, onBack }: { templa
           <div className="rounded-md border bg-muted/30 p-3 whitespace-pre-wrap text-sm">{template.body}</div>
         </CardContent>
       </Card>
+
+      {Array.isArray(template.twilio_content_types?.["twilio/carousel"]?.cards) && (
+        <Card>
+          <CardHeader><CardTitle className="text-base">Carousel Cards</CardTitle></CardHeader>
+          <CardContent className="flex gap-3 overflow-x-auto pb-3">
+            {(template.twilio_content_types!["twilio/carousel"].cards as any[]).map((card, i) => (
+              <div key={i} className="w-56 shrink-0 rounded-md border overflow-hidden text-sm">
+                {/\.(jpe?g|png)(\?|$)/i.test(String(card?.media || ""))
+                  ? <img src={card.media} alt="" className="h-32 w-full object-cover" />
+                  : <p className="h-32 bg-muted p-2 text-xs break-all text-muted-foreground">{card?.media || "No media"}</p>}
+                <div className="p-2 space-y-1">
+                  <p className="text-[11px] text-muted-foreground">Card {i + 1}</p>
+                  {card?.title && <p className="font-medium">{card.title}</p>}
+                  <p className="text-xs whitespace-pre-wrap">{card?.body}</p>
+                </div>
+                {(Array.isArray(card?.actions) ? card.actions : []).map((a: any, b: number) => (
+                  <div key={b} className="border-t px-2 py-1.5 text-xs">
+                    <span className="font-medium">{a?.title}</span>{" "}
+                    <span className="text-muted-foreground break-all">{a?.type === "URL" ? a.url : a?.type === "PHONE_NUMBER" ? a.phone : "Quick reply"}</span>
+                  </div>
+                ))}
+              </div>
+            ))}
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardHeader><CardTitle className="text-base">API Content Definition</CardTitle></CardHeader>

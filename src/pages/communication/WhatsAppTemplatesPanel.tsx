@@ -25,6 +25,9 @@ import {
 } from "@/lib/whatsappVariables";
 import { InsertVariablePicker } from "@/components/communication/InsertVariablePicker";
 import WhatsAppTemplateDetails from "./WhatsAppTemplateDetails";
+import { CarouselCardsEditor, CarouselPreview } from "@/components/communication/CarouselCardsEditor";
+import { CAROUSEL_LIMITS, carouselProblems, draftFromType, draftToCards, emptyCarousel, mediaKind } from "@/lib/whatsappCarousel";
+import { GalleryHorizontal } from "lucide-react";
 
 interface WhatsAppTemplate {
   id: string;
@@ -49,7 +52,7 @@ const statusColors: Record<string, string> = {
   rejected: "bg-destructive/10 text-destructive",
 };
 
-type ContentType = "text" | "media" | "call_to_action";
+type ContentType = "text" | "media" | "call_to_action" | "carousel";
 type CtaButton = { type: "URL" | "PHONE_NUMBER"; title: string; url: string; phone: string };
 
 const emptyCta = (): CtaButton => ({ type: "URL", title: "", url: "", phone: "" });
@@ -65,6 +68,7 @@ const initialForm = {
   mediaUrl: "",
   ctaButtons: [emptyCta()] as CtaButton[],
   variableSamples: {} as Record<string, string>,
+  carousel: emptyCarousel(),
 };
 
 export default function WhatsAppTemplatesPanel() {
@@ -109,6 +113,40 @@ export default function WhatsAppTemplatesPanel() {
     }
   };
 
+  // Carousel card media: images up to 5 MB, videos up to 16 MB (WhatsApp limits).
+  const uploadCarouselMedia = async (file: File): Promise<string | null> => {
+    const kind = mediaKind(file.name);
+    if (!kind) { toast.error("Use a JPG or PNG image, or an MP4 video"); return null; }
+    if (file.size > (kind === "image" ? CAROUSEL_LIMITS.imageBytes : CAROUSEL_LIMITS.videoBytes)) {
+      toast.error(kind === "image" ? "Image too large (max 5 MB)" : "Video too large (max 16 MB)");
+      return null;
+    }
+    try {
+      const { data: { user: authUser } } = await supabase.auth.getUser();
+      if (!authUser) throw new Error("Not signed in");
+      const ext = file.name.split(".").pop() || "bin";
+      const path = `${authUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+      const { error: upErr } = await supabase.storage.from("whatsapp-media").upload(path, file, { contentType: file.type, cacheControl: "3600" });
+      if (upErr) throw upErr;
+      return supabase.storage.from("whatsapp-media").getPublicUrl(path).data.publicUrl;
+    } catch (e: any) {
+      toast.error(e?.message || "Upload failed");
+      return null;
+    }
+  };
+
+  // Carousel is offered only once the deployed function can create it; an older one would make a text template.
+  const { data: carouselAvailable = false } = useQuery({
+    queryKey: ["whatsapp-template-features"],
+    staleTime: 5 * 60_000,
+    retry: false,
+    queryFn: async () => {
+      const response = await invoke({ action: "features" });
+      const json = await response.json().catch(() => ({}));
+      return Array.isArray(json?.template_features) && json.template_features.includes("carousel");
+    },
+  });
+
   const invoke = async (payload: Record<string, unknown>) => {
     const { data: { session } } = await supabase.auth.getSession();
     const response = await fetch(
@@ -137,6 +175,10 @@ export default function WhatsAppTemplatesPanel() {
       };
       if (templateData.contentType === "media") {
         payload.media_url = templateData.mediaUrl.trim();
+      }
+      if (templateData.contentType === "carousel") {
+        payload.category = "MARKETING";
+        payload.carousel_cards = draftToCards(templateData.carousel);
       }
       if (templateData.contentType === "call_to_action") {
         payload.cta_actions = templateData.ctaButtons.map((b) => ({
@@ -270,7 +312,10 @@ export default function WhatsAppTemplatesPanel() {
   const samplesValid = validation.variables.every(
     (v) => (form.variableSamples[v] || "").trim().length > 0,
   );
+  const isCarousel = form.contentType === "carousel";
+  const carouselIssues = isCarousel ? carouselProblems(twilioBody, draftToCards(form.carousel)) : [];
   const canSubmit =
+    carouselIssues.length === 0 &&
     !!form.name &&
     !!form.body &&
     validation.valid &&
@@ -297,8 +342,12 @@ export default function WhatsAppTemplatesPanel() {
     let contentType: ContentType = "text";
     let mediaUrl = "";
     let ctaButtons: CtaButton[] = [emptyCta()];
+    let carousel = emptyCarousel();
 
-    if (types["twilio/media"]) {
+    if (types["twilio/carousel"]) {
+      contentType = "carousel";
+      carousel = draftFromType(types["twilio/carousel"]);
+    } else if (types["twilio/media"]) {
       contentType = "media";
       const mediaArr = types["twilio/media"]?.media;
       if (Array.isArray(mediaArr) && typeof mediaArr[0] === "string") {
@@ -334,6 +383,7 @@ export default function WhatsAppTemplatesPanel() {
       mediaUrl,
       ctaButtons,
       variableSamples: {},
+      carousel,
     });
     setShowCreateDialog(true);
     toast.info("Duplicated — review and click Create to submit");
@@ -527,18 +577,20 @@ export default function WhatsAppTemplatesPanel() {
           <div className="space-y-4">
             <div>
               <Label>Content Type</Label>
-              <div className="grid grid-cols-3 gap-2 mt-1">
+              <div className={`grid gap-2 mt-1 ${carouselAvailable ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3"}`}>
                 {([
                   { v: "text", icon: MessageCircle, label: "Text", desc: "Plain message" },
                   { v: "media", icon: ImageIcon, label: "Media", desc: "Image, video or PDF" },
                   { v: "call_to_action", icon: Link2, label: "Call to action", desc: "Button to URL or phone" },
+                  ...(carouselAvailable || form.contentType === "carousel"
+                    ? [{ v: "carousel", icon: GalleryHorizontal, label: "Carousel", desc: "Swipeable cards" }] as const : []),
                 ] as const).map(({ v, icon: Icon, label, desc }) => {
                   const active = form.contentType === v;
                   return (
                     <button
                       type="button"
                       key={v}
-                      onClick={() => setForm((f) => ({ ...f, contentType: v }))}
+                      onClick={() => setForm((f) => ({ ...f, contentType: v, ...(v === "carousel" ? { category: "MARKETING" } : {}) }))}
                       className={`flex flex-col items-start gap-1 rounded-md border p-3 text-left transition-colors ${
                         active ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50"
                       }`}
@@ -567,7 +619,7 @@ export default function WhatsAppTemplatesPanel() {
             <div className="grid grid-cols-2 gap-4">
               <div>
                 <Label>Category</Label>
-                <Select value={form.category} onValueChange={(v) => setForm({ ...form, category: v })}>
+                <Select value={isCarousel ? "MARKETING" : form.category} disabled={isCarousel} onValueChange={(v) => setForm({ ...form, category: v })}>
                   <SelectTrigger><SelectValue /></SelectTrigger>
                   <SelectContent>
                     <SelectItem value="UTILITY">Utility</SelectItem>
@@ -638,7 +690,7 @@ export default function WhatsAppTemplatesPanel() {
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <Label>Message Body</Label>
+                <Label>{isCarousel ? "Message above the cards" : "Message Body"}</Label>
                 <InsertVariablePicker onInsert={insertVariableAtCursor} />
               </div>
               <Textarea
@@ -693,6 +745,19 @@ export default function WhatsAppTemplatesPanel() {
                 </div>
               )}
             </div>
+
+            {isCarousel && (
+              <>
+                <CarouselCardsEditor draft={form.carousel} onChange={(carousel) => setForm((f) => ({ ...f, carousel }))} onUpload={uploadCarouselMedia} />
+                {carouselIssues.length > 0 && (form.body || form.carousel.cards.some((c) => c.body || c.media)) && (
+                  <div className="rounded-md bg-destructive/10 p-2 space-y-1">
+                    {carouselIssues.map((issue) => (
+                      <p key={issue} className="text-xs text-destructive flex items-center gap-1"><AlertTriangle className="h-3 w-3 shrink-0" />{issue}</p>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
 
             {form.contentType === "call_to_action" && (
               <div className="rounded-md border bg-muted/30 p-3 space-y-3">
@@ -761,6 +826,7 @@ export default function WhatsAppTemplatesPanel() {
                   </TabsList>
                   <TabsContent value="friendly">
                     <div className="rounded-md border bg-[#e5ddd5] dark:bg-muted/50 p-3">
+                      {isCarousel ? <CarouselPreview message={form.body} draft={form.carousel} /> : (
                       <div className="rounded-lg bg-background shadow-sm p-3 space-y-2 max-w-sm">
                         {form.contentType === "media" && form.mediaUrl && (
                           /\.(jpe?g|png|gif|webp)$/i.test(form.mediaUrl) ? (
@@ -784,6 +850,7 @@ export default function WhatsAppTemplatesPanel() {
                           </div>
                         )}
                       </div>
+                      )}
                     </div>
                   </TabsContent>
                   <TabsContent value="twilio">
