@@ -1,9 +1,12 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
+import { buildCarouselType, carouselProblems, mapMediaLinks, readCards } from "../_shared/whatsapp-carousel.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  // Visible on every response (even a 401) so a deploy can be verified without a login.
+  'X-Templates-Build': 'carousel-2026-12-07',
 };
 
 const CONTENT_API_BASE = 'https://content.twilio.com';
@@ -55,7 +58,8 @@ function deriveTwilioMetadata(types: Record<string, any> | null | undefined) {
     let m: RegExpExecArray | null;
     while ((m = re.exec(s)) !== null) required.add(m[1]);
   };
-  for (const v of Object.values(t)) {
+  const cards = Array.isArray(t['twilio/carousel']?.cards) ? t['twilio/carousel'].cards : [];
+  for (const v of [...Object.values(t), ...cards]) {
     if (!v || typeof v !== 'object') continue;
     const obj = v as Record<string, unknown>;
     collect(obj.body);
@@ -208,6 +212,13 @@ serve(async (req) => {
       const body = await req.json();
       const action = body.action || 'create';
 
+      // Lets the screen offer only what this deployed version can create.
+      if (action === 'features') {
+        return new Response(JSON.stringify({ template_features: ['carousel'] }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
       if (action === 'import-from-twilio') {
         const twilio = getTwilioAuth();
         if (!twilio) {
@@ -253,6 +264,8 @@ serve(async (req) => {
             templateBody = content.types['twilio/media'].body;
           } else if (content.types?.['twilio/quick-reply']?.body) {
             templateBody = content.types['twilio/quick-reply'].body;
+          } else if (content.types?.['twilio/carousel']?.body) {
+            templateBody = content.types['twilio/carousel'].body;
           } else {
             templateBody = JSON.stringify(content.types || {});
           }
@@ -288,6 +301,7 @@ serve(async (req) => {
             'twilio/text': 'UTILITY',
             'twilio/media': 'MARKETING',
             'twilio/quick-reply': 'UTILITY',
+            'twilio/carousel': 'MARKETING',
           };
           const firstType = Object.keys(content.types || {})[0] || '';
           const category = categoryMap[firstType] || 'UTILITY';
@@ -532,21 +546,10 @@ serve(async (req) => {
         const rawTypes = (tmpl.twilio_content_types || {}) as Record<string, any>;
         const cleanedTypes: Record<string, any> = JSON.parse(JSON.stringify(rawTypes));
         if (action === 'repair-media-url') {
-          for (const v of Object.values(cleanedTypes)) {
-            if (!v || typeof v !== 'object') continue;
-            const obj = v as Record<string, unknown>;
-            if (typeof obj.media === 'string') obj.media = sanitizeUrl(obj.media);
-            if (Array.isArray(obj.media)) obj.media = obj.media.map((m: unknown) => typeof m === 'string' ? sanitizeUrl(m) : m);
-          }
+          mapMediaLinks(cleanedTypes, sanitizeUrl);
         } else {
           // refresh-media-cache: bust Twilio/Meta's cached bytes by appending a cache-busting query param
-          for (const v of Object.values(cleanedTypes)) {
-            if (!v || typeof v !== 'object') continue;
-            const obj = v as Record<string, unknown>;
-            const bust = (u: string) => { try { const x = new URL(u); x.searchParams.set('_cb', String(Date.now())); return x.toString(); } catch { return u; } };
-            if (typeof obj.media === 'string') obj.media = bust(obj.media);
-            if (Array.isArray(obj.media)) obj.media = obj.media.map((m: unknown) => typeof m === 'string' ? bust(m) : m);
-          }
+          mapMediaLinks(cleanedTypes, (u) => { try { const x = new URL(u); x.searchParams.set('_cb', String(Date.now())); return x.toString(); } catch { return u; } });
         }
 
         const createResp = await twilioFetch(`${CONTENT_API_BASE}/v1/Content`, {
@@ -737,9 +740,10 @@ serve(async (req) => {
       //   - twilio/text             (default, body only)
       //   - twilio/media            (header media URL + body)
       //   - twilio/call-to-action   (body + up to 2 URL/PHONE buttons)
+      //   - twilio/carousel         (body + 2 to 10 cards; see _shared/whatsapp-carousel.ts)
       const {
         name,
-        category,
+        category: requestedCategory,
         language,
         body: templateBody,
         content_type: contentTypeRaw,
@@ -748,8 +752,10 @@ serve(async (req) => {
         variable_samples: variableSamplesRaw,
       } = body;
 
-      const contentType: 'text' | 'media' | 'call_to_action' =
-        contentTypeRaw === 'media' || contentTypeRaw === 'call_to_action' ? contentTypeRaw : 'text';
+      const contentType: 'text' | 'media' | 'call_to_action' | 'carousel' =
+        contentTypeRaw === 'media' || contentTypeRaw === 'call_to_action' || contentTypeRaw === 'carousel' ? contentTypeRaw : 'text';
+      // WhatsApp only allows carousels in the Marketing category.
+      const category = contentType === 'carousel' ? 'MARKETING' : requestedCategory;
 
       const MARKER_RE = /\n?<!--vars:\{[^}]*\}-->/;
       const twilioCleanBody = typeof templateBody === 'string'
@@ -819,8 +825,24 @@ serve(async (req) => {
         }
       }
 
+      const carouselCards = contentType === 'carousel' ? readCards(body.carousel_cards) : [];
+      if (contentType === 'carousel') {
+        const problems = carouselProblems(String(twilioCleanBody ?? ''), carouselCards);
+        if (problems.length > 0) {
+          return new Response(JSON.stringify({ success: false, error: problems.join(' ') }), {
+            status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
+        carouselCards.forEach((card) => {
+          card.media = sanitizeUrl(card.media);
+          card.actions.forEach((a) => { if (a.type === 'URL') a.url = sanitizeUrl(a.url); });
+        });
+      }
+
       const twilioTypes: Record<string, any> = {};
-      if (contentType === 'media') {
+      if (contentType === 'carousel') {
+        twilioTypes['twilio/carousel'] = buildCarouselType(String(twilioCleanBody), carouselCards);
+      } else if (contentType === 'media') {
         twilioTypes['twilio/media'] = {
           body: twilioCleanBody,
           media: [sanitizeUrl(mediaUrl)],
@@ -857,6 +879,45 @@ serve(async (req) => {
           }),
           { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } },
         );
+      }
+
+      // Carousels go to Twilio first, so one that is refused leaves nothing half-saved, and the reason is shown.
+      if (contentType === 'carousel') {
+        const reply = (payload: unknown, status = 200) =>
+          new Response(JSON.stringify(payload), { status, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        const twilio = getTwilioAuth();
+        if (!twilio) return reply({ success: false, error: 'Twilio credentials not configured' });
+        const jsonHeaders = { 'Authorization': twilio.authHeader, 'Content-Type': 'application/json' };
+        const createResp = await twilioFetch(`${CONTENT_API_BASE}/v1/Content`, {
+          method: 'POST', headers: jsonHeaders,
+          body: JSON.stringify({ friendly_name: name, language: language || 'en', variables: variableSamples, types: twilioTypes }),
+        });
+        const created = await createResp.json().catch(() => ({}));
+        if (!createResp.ok || !created.sid) {
+          console.error('Twilio refused the carousel:', JSON.stringify(created));
+          return reply({ success: false, error: `Twilio did not accept the carousel: ${created?.message || `HTTP ${createResp.status}`}` });
+        }
+        const discard = () => twilioFetch(`${CONTENT_API_BASE}/v1/Content/${created.sid}`, { method: 'DELETE', headers: { 'Authorization': twilio.authHeader } })
+          .catch((e) => console.error('Could not remove the unused Twilio content:', e));
+        const approvalResp = await twilioFetch(`${CONTENT_API_BASE}/v1/Content/${created.sid}/ApprovalRequests/whatsapp`, {
+          method: 'POST', headers: jsonHeaders, body: JSON.stringify({ name, category: 'marketing' }),
+        });
+        if (!approvalResp.ok) {
+          const refusal = await approvalResp.json().catch(() => ({}));
+          await discard();
+          return reply({ success: false, error: `WhatsApp approval request was refused: ${refusal?.message || `HTTP ${approvalResp.status}`}` });
+        }
+        const { data: saved, error: saveError } = await supabase.from('whatsapp_templates').insert({
+          name, category, language: language || 'en', body: templateBody, status: 'submitted', created_by: user.id,
+          twilio_content_sid: created.sid, twilio_content_types: twilioTypes, twilio_template_type: meta.templateType,
+          twilio_media_url: meta.mediaUrl, twilio_media_is_variable: meta.mediaIsVariable,
+          twilio_required_variables: meta.requiredVariables, twilio_synced_at: new Date().toISOString(),
+        }).select().single();
+        if (saveError) {
+          await discard();
+          return reply({ success: false, error: saveError.message }, 500);
+        }
+        return reply(saved, 201);
       }
 
       const { data: template, error: insertError } = await supabase
