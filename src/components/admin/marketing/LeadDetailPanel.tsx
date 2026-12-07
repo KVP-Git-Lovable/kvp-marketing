@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { databaseToSegmentType } from "@/lib/marketingSegments";
 import { phoneKey, repliedJourneys } from "@/lib/leadReplies";
+import { isBsnImported } from "@/lib/leadImport";
 import { createPortal } from "react-dom";
 import { useNavigate } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -198,9 +199,12 @@ export function LeadDetailPanel({ open, onOpenChange, contactId, onChanged }: Pr
   // List View that audience was linked to (meta_custom_audiences.source_list_view_id). Meta's own
   // Custom Audience API never exposes real membership back to this app, so this reuses the List
   // View membership already resolved above rather than tracking membership separately.
+  // Leads copied from Bharath Sales Navigator keep an empty Campaigns section.
+  const importedFromBsn = isBsnImported(activityQuery.data);
+
   const campaignsQuery = useQuery({
     queryKey: ["marketing-lead-campaigns", contactId, contact?.email, (membershipQuery.data || []).map((lv) => lv.id).join(",")],
-    enabled: open && !!contactId && !membershipQuery.isLoading && (membershipQuery.data || []).length > 0,
+    enabled: open && !!contactId && !activityQuery.isLoading && !importedFromBsn && !membershipQuery.isLoading && (membershipQuery.data || []).length > 0,
     retry: false,
     queryFn: async () => {
       const listViewIds = (membershipQuery.data || []).map((lv) => lv.id);
@@ -416,7 +420,9 @@ export function LeadDetailPanel({ open, onOpenChange, contactId, onChanged }: Pr
 
                 <div className="rounded-lg border bg-card p-4 space-y-2">
                   <p className="text-sm font-semibold">Campaigns</p>
-                  {membershipQuery.isLoading || campaignsQuery.isLoading || repliedJourneysQuery.isLoading ? (
+                  {importedFromBsn ? (
+                    <p className="text-xs text-muted-foreground">No campaigns for leads imported from Bharath Sales Navigator.</p>
+                  ) : activityQuery.isLoading || membershipQuery.isLoading || campaignsQuery.isLoading || repliedJourneysQuery.isLoading ? (
                     <p className="text-xs text-muted-foreground">Checking...</p>
                   ) : campaignsQuery.isError && (repliedJourneysQuery.data || []).length === 0 ? (
                     <p className="text-xs text-muted-foreground">Campaign links are not available yet (database update pending).</p>
