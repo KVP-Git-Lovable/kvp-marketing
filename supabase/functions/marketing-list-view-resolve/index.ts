@@ -4,7 +4,22 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  // Visible on every response (even a 401) so a deploy can be verified without a login.
+  "X-List-View-Build": "paged-2026-12-08",
 };
+
+// The database returns at most 1,000 rows per request, so lists are read a page at a time.
+const PAGE = 1000;
+async function readAllIds(page: (from: number, to: number) => any, key = "id"): Promise<string[]> {
+  const ids: string[] = [];
+  for (let from = 0; from < 1_000_000; from += PAGE) {
+    const { data, error } = await page(from, from + PAGE - 1);
+    if (error) throw error;
+    for (const r of data || []) ids.push(r[key]);
+    if (!data || data.length < PAGE) break;
+  }
+  return ids;
+}
 
 // Resolves a marketing_contact_list_views filter set (or inline filters)
 // against marketing_contacts. List Views are never snapshotted — matching
@@ -54,10 +69,18 @@ function applyFilters(query: any, filters: FilterRow[]) {
 }
 
 async function getMemberIds(supabase: any, listViewId: string): Promise<Set<string>> {
-  const { data, error } = await supabase
-    .from("marketing_contact_list_view_members").select("contact_id").eq("list_view_id", listViewId);
-  if (error) throw error;
-  return new Set((data || []).map((r: { contact_id: string }) => r.contact_id));
+  return new Set(await readAllIds((from, to) => supabase
+    .from("marketing_contact_list_view_members").select("contact_id").eq("list_view_id", listViewId)
+    .order("contact_id").range(from, to), "contact_id"));
+}
+
+// Every contact of this database matching the filters (optionally only those with a phone).
+function matchingIds(supabase: any, databaseType: string, filters: FilterRow[], phoneOnly = false): Promise<string[]> {
+  return readAllIds((from, to) => {
+    let query = supabase.from("marketing_contacts").select("id").eq("database_type", databaseType);
+    if (phoneOnly) query = query.not("phone", "is", null);
+    return applyFilters(query, filters).order("id").range(from, to);
+  });
 }
 
 serve(async (req) => {
@@ -110,11 +133,7 @@ serve(async (req) => {
     }
 
     if (mode === "ids") {
-      let query = supabase.from("marketing_contacts").select("id").eq("database_type", databaseType).not("phone", "is", null);
-      query = applyFilters(query, filters);
-      const { data, error } = await query;
-      if (error) throw error;
-      const idSet = new Set((data || []).map((r: { id: string }) => r.id));
+      const idSet = new Set(await matchingIds(supabase, databaseType, filters, true));
       if (listViewId) {
         for (const id of await getMemberIds(supabase, listViewId)) idSet.add(id);
       }
@@ -125,11 +144,7 @@ serve(async (req) => {
 
     if (mode === "preview") {
       if (listViewId) {
-        let idQuery = supabase.from("marketing_contacts").select("id").eq("database_type", databaseType);
-        idQuery = applyFilters(idQuery, filters);
-        const { data: idData, error: idErr } = await idQuery;
-        if (idErr) throw idErr;
-        const idSet = new Set((idData || []).map((r: { id: string }) => r.id));
+        const idSet = new Set(await matchingIds(supabase, databaseType, filters));
         for (const id of await getMemberIds(supabase, listViewId)) idSet.add(id);
 
         const allIds = Array.from(idSet);
@@ -163,11 +178,7 @@ serve(async (req) => {
 
     // mode === "count"
     if (listViewId) {
-      let idQuery = supabase.from("marketing_contacts").select("id").eq("database_type", databaseType);
-      idQuery = applyFilters(idQuery, filters);
-      const { data: idData, error: idErr } = await idQuery;
-      if (idErr) throw idErr;
-      const idSet = new Set((idData || []).map((r: { id: string }) => r.id));
+      const idSet = new Set(await matchingIds(supabase, databaseType, filters));
       for (const id of await getMemberIds(supabase, listViewId)) idSet.add(id);
       return new Response(JSON.stringify({ count: idSet.size }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
