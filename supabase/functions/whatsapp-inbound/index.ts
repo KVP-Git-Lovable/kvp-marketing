@@ -1,24 +1,14 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { Buffer } from "node:buffer";
+import { claimAutoReply, replyTwiml, validTwilioSignature } from "../_shared/kvp-auto-reply.ts";
 
 // Records WhatsApp replies for KVP Marketing (shown in Journey Analytics → Conversations and
-// used for Reply Rate). It never replies: the response is always an empty TwiML document.
-// Point the sender's "incoming messages" webhook at this function instead of webhook-whatsapp.
-const BUILD = 'inbound-2026-11-10';
-const EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>';
-// X-Inbound-Result says what happened (useful when checking the Twilio webhook): stored, duplicate, bad-signature, no-auth-token, error.
-const xml = (status = 200, result = 'ignored') =>
-  new Response(EMPTY_TWIML, { status, headers: { 'Content-Type': 'text/xml', 'X-Inbound-Build': BUILD, 'X-Inbound-Result': result, 'Access-Control-Expose-Headers': 'x-inbound-build, x-inbound-result' } });
-
-// Twilio signs the full URL plus the POST params sorted by key.
-function validSignature(url: string, params: Record<string, string>, signature: string, authToken: string): boolean {
-  const data = url + Object.keys(params).sort().map((k) => k + params[k]).join('');
-  const expected = createHmac('sha1', authToken).update(data).digest('base64');
-  const a = Buffer.from(expected), b = Buffer.from(signature);
-  return a.length === b.length && timingSafeEqual(a, b);
-}
+// used for Reply Rate), and answers each new message with the KVP automatic reply, at most once a
+// day per number (see _shared/kvp-auto-reply.ts). Point the sender's "incoming messages" webhook here.
+const BUILD = 'inbound-autoreply-2026-12-08';
+// X-Inbound-Result says what happened (useful when checking the Twilio webhook): stored, stored+replied, duplicate, bad-signature, no-auth-token, error.
+const xml = (status = 200, result = 'ignored', reply: string | null = null) =>
+  new Response(replyTwiml(reply), { status, headers: { 'Content-Type': 'text/xml', 'X-Inbound-Build': BUILD, 'X-Inbound-Result': result, 'Access-Control-Expose-Headers': 'x-inbound-build, x-inbound-result' } });
 
 serve(async (req) => {
   if (req.method === 'GET') return new Response('ok', { headers: { 'X-Inbound-Build': BUILD, 'Access-Control-Expose-Headers': 'x-inbound-build' } });
@@ -34,7 +24,7 @@ serve(async (req) => {
     const signature = req.headers.get('x-twilio-signature') ?? '';
     // Fail closed: without the auth token we cannot tell Twilio from anyone else.
     if (!authToken) { console.error('whatsapp-inbound: TWILIO_AUTH_TOKEN is not set'); return xml(500, 'no-auth-token'); }
-    if (!validSignature(`${supabaseUrl}/functions/v1/whatsapp-inbound`, params, signature, authToken)) {
+    if (!validTwilioSignature(`${supabaseUrl}/functions/v1/whatsapp-inbound`, params, signature, authToken)) {
       console.warn('whatsapp-inbound: signature mismatch');
       return xml(403, 'bad-signature');
     }
@@ -53,7 +43,8 @@ serve(async (req) => {
         media_url: params.MediaUrl0 || null,
       });
       if (error) { console.error('whatsapp-inbound insert failed:', error.message); return xml(200, 'error'); }
-      return xml(200, 'stored');
+      const reply = await claimAutoReply(supabase, from, to).catch((e) => { console.error('auto-reply failed:', e); return null; });
+      return xml(200, reply ? 'stored+replied' : 'stored', reply);
     }
     return xml(200, 'duplicate');
   } catch (err) {

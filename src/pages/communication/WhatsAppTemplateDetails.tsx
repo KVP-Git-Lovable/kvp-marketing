@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
-import { ArrowLeft, RefreshCw, Send, Wrench, CheckCircle2, XCircle, Loader2, Stethoscope } from "lucide-react";
+import { ArrowLeft, RefreshCw, Send, Activity, Wrench, CheckCircle2, XCircle, Loader2, Stethoscope } from "lucide-react";
 import { toast } from "sonner";
 import { format } from "date-fns";
 
@@ -41,6 +41,7 @@ export default function WhatsAppTemplateDetails({ templateId, onBack }: { templa
   const [showSendTest, setShowSendTest] = useState(false);
   const [testTo, setTestTo] = useState("");
   const [testVars, setTestVars] = useState<Record<string, string>>({});
+  const [delivery, setDelivery] = useState<{ status: string; to?: string; sent_at?: string; error_code?: string | null; error_message?: string | null; explanation?: string | null } | null>(null);
   const [twilioCheck, setTwilioCheck] = useState<Record<string, any> | null>(null);
   const [verifyResult, setVerifyResult] = useState<{ ok: boolean; status: number; content_type: string | null; content_length: string | null; error?: string } | null>(null);
 
@@ -105,11 +106,18 @@ export default function WhatsAppTemplateDetails({ templateId, onBack }: { templa
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const deliveryMutation = useMutation({
+    mutationFn: () => invoke({ action: "test-delivery", template_id: templateId }),
+    onSuccess: (data) => setDelivery(data),
+    onError: (e: Error) => toast.error(e.message),
+  });
+
   const sendTestMutation = useMutation({
     mutationFn: () => invoke({ action: "send-test", template_id: templateId, to: testTo, variables: testVars }),
     onSuccess: () => {
       setShowSendTest(false); setTestTo(""); setTestVars({});
-      toast.success("Test message sent");
+      setDelivery(null);
+      toast.success("Test message accepted by Twilio. Use Check delivery in a minute to see if it arrived.");
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -144,11 +152,26 @@ export default function WhatsAppTemplateDetails({ templateId, onBack }: { templa
           <Button variant="outline" size="sm" onClick={() => twilioCheckMutation.mutate()} disabled={twilioCheckMutation.isPending}>
             {twilioCheckMutation.isPending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Stethoscope className="h-4 w-4 mr-2" />} Check Twilio
           </Button>
+          <Button variant="outline" size="sm" onClick={() => deliveryMutation.mutate()} disabled={deliveryMutation.isPending || !template.twilio_content_sid}>
+            {deliveryMutation.isPending ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Activity className="h-4 w-4 mr-2" />} Check delivery
+          </Button>
           <Button size="sm" onClick={() => setShowSendTest(true)} disabled={!template.twilio_content_sid || template.status !== "approved"} title={template.status !== "approved" ? "Only approved templates can be test-sent" : undefined}>
             <Send className="h-4 w-4 mr-2" /> Send Test
           </Button>
         </div>
       </div>
+
+      {delivery && (
+        <div className={`rounded-md p-3 text-sm space-y-1 ${["failed", "undelivered"].includes(delivery.status) ? "bg-destructive/10" : delivery.status === "delivered" || delivery.status === "read" ? "bg-green-50 dark:bg-green-950" : "bg-muted"}`}>
+          <p className="font-medium">
+            Latest test{delivery.to ? ` to ${delivery.to}` : ""}{delivery.sent_at ? ` (${format(new Date(delivery.sent_at), "MMM d, HH:mm")})` : ""}: <span className="capitalize">{delivery.status}</span>
+            {delivery.error_code ? ` · error ${delivery.error_code}` : ""}
+          </p>
+          {delivery.explanation && <p className="text-xs">{delivery.explanation}</p>}
+          {delivery.error_message && delivery.error_message !== delivery.explanation && <p className="text-xs text-muted-foreground">Twilio: {delivery.error_message}</p>}
+          {["queued", "sending", "sent", "accepted"].includes(delivery.status) && <p className="text-xs text-muted-foreground">Not confirmed yet. Check again in a minute.</p>}
+        </div>
+      )}
 
       {template.rejection_reason && (
         <div className="rounded-md bg-destructive/10 p-3 text-sm text-destructive">Rejection reason: {template.rejection_reason}</div>

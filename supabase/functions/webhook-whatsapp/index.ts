@@ -1,18 +1,20 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { GoogleGenerativeAI } from "https://esm.sh/@google/generative-ai@0.21.0";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.1";
+import { claimAutoReply, replyTwiml, validTwilioSignature } from "../_shared/kvp-auto-reply.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   // Visible on every response so a deploy can be verified without credentials.
-  'X-Webhook-Build': 'silent-2026-11-06',
+  'X-Webhook-Build': 'autoreply-2026-12-08',
 };
 
 // KVP Marketing sends WhatsApp through journeys and templates only. This webhook is the QuickApp
 // field-sales retailer bot (greeting + Place Order template, retailer assistant, "not registered"
 // replies), which must NOT answer messages sent to the KVP number. Keep false; the old code below
-// stays in place, unreachable, so it can be switched back on deliberately.
+// stays in place, unreachable, so it can be switched back on deliberately. Instead, signed Twilio
+// messages get the fixed KVP automatic reply, at most once a day per number (_shared/kvp-auto-reply.ts).
 const KVP_AUTO_REPLIES_ENABLED = false;
 
 const MEMORY_TTL = 30 * 60 * 1000; // 30 minutes
@@ -2233,10 +2235,12 @@ serve(async (req) => {
     let from = '';
     let messageSid = '';
     let profileName = '';
+    const signedParams: Record<string, string> = {};
 
     if (contentType.includes('application/x-www-form-urlencoded')) {
       const formData = await req.text();
       const params = new URLSearchParams(formData);
+      params.forEach((v, k) => { signedParams[k] = v; });
       body = params.get('Body') || '';
       from = params.get('From') || '';
       messageSid = params.get('MessageSid') || '';
@@ -2264,8 +2268,16 @@ serve(async (req) => {
 
     // No automatic replies for KVP Marketing: acknowledge Twilio with an empty TwiML and stop.
     if (!KVP_AUTO_REPLIES_ENABLED) {
-      console.log(`webhook_latency_ms=${(performance.now() - t0).toFixed(0)} path=auto-replies-disabled`);
-      return sendEmptyTwiml();
+      // Only a message really signed by Twilio gets the fixed KVP reply.
+      const authToken = Deno.env.get('TWILIO_AUTH_TOKEN');
+      const signed = !!authToken && validTwilioSignature(
+        `${Deno.env.get('SUPABASE_URL')}/functions/v1/webhook-whatsapp`, signedParams, req.headers.get('x-twilio-signature') ?? '', authToken);
+      const contact = phone.replace(/^whatsapp:/, '');
+      const reply = signed && contact
+        ? await claimAutoReply(getSupabaseClient(), contact, (signedParams.To || '').replace(/^whatsapp:/, '')).catch((e) => { console.error('auto-reply failed:', e); return null; })
+        : null;
+      console.log(`webhook_latency_ms=${(performance.now() - t0).toFixed(0)} path=kvp-auto-reply replied=${!!reply} signed=${signed}`);
+      return new Response(replyTwiml(reply), { status: 200, headers: { ...corsHeaders, 'Content-Type': 'text/xml' } });
     }
 
     // ── Fast-path: greeting → instant TwiML text reply, then template w/ button async ──

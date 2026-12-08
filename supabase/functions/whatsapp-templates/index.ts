@@ -1,12 +1,13 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
 import { buildCarouselType, carouselProblems, mapMediaLinks, readCards } from "../_shared/whatsapp-carousel.ts";
+import { explainTwilioError } from "../_shared/twilio-errors.ts";
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   // Visible on every response (even a 401) so a deploy can be verified without a login.
-  'X-Templates-Build': 'carousel-2026-12-07',
+  'X-Templates-Build': 'test-delivery-2026-12-08',
 };
 
 const CONTENT_API_BASE = 'https://content.twilio.com';
@@ -652,6 +653,38 @@ serve(async (req) => {
         }
 
         return new Response(JSON.stringify(out), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+      }
+
+      // What happened to the latest test send of a template, read from Twilio (Twilio only knows the
+      // final outcome after Meta has tried to deliver, so "accepted" at send time is not "delivered").
+      if (action === 'test-delivery') {
+        const { template_id } = body;
+        const reply = (payload: unknown) => new Response(JSON.stringify(payload), { headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+        const { data: last } = await supabase.from('whatsapp_message_log')
+          .select('id, twilio_sid, to_number, created_at, status, error_code, error_message')
+          .eq('template_id', template_id).like('body', '[Test]%').order('created_at', { ascending: false }).limit(1).maybeSingle();
+        if (!last) return reply({ success: false, error: 'No test send found for this template yet.' });
+        if (!last.twilio_sid) {
+          return reply({ success: true, to: last.to_number, sent_at: last.created_at, status: 'failed', error_code: last.error_code,
+            error_message: last.error_message, explanation: explainTwilioError(last.error_code) ?? last.error_message });
+        }
+        const twilio = getTwilioAuth();
+        if (!twilio) return reply({ success: false, error: 'Twilio credentials not configured' });
+        const resp = await twilioFetch(`https://api.twilio.com/2010-04-01/Accounts/${twilio.accountSid}/Messages/${last.twilio_sid}.json`, {
+          headers: { 'Authorization': twilio.authHeader },
+        });
+        const msg = await resp.json().catch(() => ({}));
+        if (!resp.ok) return reply({ success: false, error: msg?.message || `Twilio error ${resp.status}` });
+        const status = String(msg.status || 'unknown');
+        const errorCode = msg.error_code != null ? String(msg.error_code) : null;
+        await supabase.from('whatsapp_message_log').update({
+          status: ['failed', 'undelivered'].includes(status) ? 'failed' : status, error_code: errorCode, error_message: msg.error_message ?? null,
+          updated_at: new Date().toISOString(),
+        }).eq('id', last.id);
+        return reply({
+          success: true, sid: last.twilio_sid, to: last.to_number, sent_at: last.created_at, status,
+          error_code: errorCode, error_message: msg.error_message ?? null, explanation: explainTwilioError(errorCode),
+        });
       }
 
       if (action === 'send-test') {
