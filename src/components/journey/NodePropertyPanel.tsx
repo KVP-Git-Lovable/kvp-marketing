@@ -231,7 +231,7 @@ export function NodePropertyPanel({ node, templates, adSets, metaAdLinkedNodeIds
                 </Select>
                 {adSets.length === 0 && (
                   <p className="text-[11px] text-destructive mt-1">
-                    No ad sets have a Custom Audience attached yet — attach one from Meta → Advertisements → Ad Sets first.
+                    No ad sets are synced yet — sync them from Meta → Advertisements → Ad Sets first.
                   </p>
                 )}
               </div>

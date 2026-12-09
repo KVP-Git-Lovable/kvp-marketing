@@ -120,12 +120,9 @@ export default function JourneyCanvas({ journeyId, onBack, initialTab }: { journ
     queryFn: async () => {
       const { data, error } = await supabase.functions.invoke("meta-api", { body: { action: "ad_sets_list" } });
       if (error) throw error;
-      // Only ad sets with a Custom Audience already attached — the raw synced list includes
-      // every ad set on the connected account, which can be large and carry naming that has
-      // nothing to do with audience targeting; requiring one already attached (set up from
-      // Meta → Advertisements → Ad Sets) keeps this picker to ones meant for this.
+      // Every synced ad set is offered, including lead-gen ad sets that have no Custom Audience yet:
+      // publishing the journey creates the audience for the step and links it to the chosen ad set.
       return (data || [])
-        .filter((a: any) => !!a.custom_audience_row_id)
         .map((a: any) => ({
           id: a.id, name: a.name, campaign_name: a.meta_campaigns?.name,
           custom_audience_name: a.meta_custom_audiences?.name, custom_audience_row_count: a.meta_custom_audiences?.row_count,
