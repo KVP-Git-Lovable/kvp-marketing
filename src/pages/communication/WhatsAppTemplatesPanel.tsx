@@ -28,6 +28,9 @@ import WhatsAppTemplateDetails from "./WhatsAppTemplateDetails";
 import { CarouselCardsEditor, CarouselPreview } from "@/components/communication/CarouselCardsEditor";
 import { CAROUSEL_LIMITS, carouselProblems, draftFromType, draftToCards, emptyCarousel, mediaKind } from "@/lib/whatsappCarousel";
 import { GalleryHorizontal } from "lucide-react";
+import { WhatsAppVideosSection } from "@/components/communication/WhatsAppVideosSection";
+import { encodeForWhatsApp } from "@/lib/whatsappVideoEncode";
+import { WHATSAPP_VIDEO_INPUT_MAX_BYTES, WHATSAPP_VIDEO_MAX_BYTES } from "@/lib/whatsappVideoSize";
 
 interface WhatsAppTemplate {
   id: string;
@@ -87,22 +90,35 @@ export default function WhatsAppTemplatesPanel() {
 
   const handleMediaUpload = async (file: File) => {
     if (!file) return;
-    // WhatsApp's own limits: documents (PDF) up to 72 MB here, videos 16 MB, images 5 MB.
+    // Documents (PDF) up to 72 MB and images up to 5 MB are sent as they are; videos are
+    // re-encoded in the browser to an Android-safe MP4 of at most 16 MB before upload.
     const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
     const isVideo = file.type.startsWith("video/");
-    const limitMb = isPdf ? 72 : isVideo ? 16 : 5;
-    if (file.size > limitMb * 1024 * 1024) {
-      toast.error(`${isPdf ? "PDF" : isVideo ? "Video" : "Image"} too large (max ${limitMb} MB)`);
+    if (isVideo && file.size > WHATSAPP_VIDEO_INPUT_MAX_BYTES) {
+      toast.error("Video too large (pick one under 500 MB; it is compressed to 16 MB)");
       return;
+    }
+    if (!isVideo) {
+      const limitMb = isPdf ? 72 : 5;
+      if (file.size > limitMb * 1024 * 1024) {
+        toast.error(`${isPdf ? "PDF" : "Image"} too large (max ${limitMb} MB)`);
+        return;
+      }
     }
     setMediaUploading(true);
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser();
       if (!authUser) throw new Error("Not signed in");
-      const ext = file.name.split(".").pop() || "bin";
+      let toUpload: Blob = file;
+      let ext = file.name.split(".").pop() || "bin";
+      if (isVideo) {
+        toast.info("Compressing video to under 16 MB…");
+        toUpload = await encodeForWhatsApp(file);
+        ext = "mp4";
+      }
       const path = `${authUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-      const { error: upErr } = await supabase.storage.from("whatsapp-media").upload(path, file, {
-        contentType: file.type,
+      const { error: upErr } = await supabase.storage.from("whatsapp-media").upload(path, toUpload, {
+        contentType: isVideo ? "video/mp4" : file.type,
         cacheControl: "3600",
       });
       if (upErr) throw upErr;
@@ -117,20 +133,31 @@ export default function WhatsAppTemplatesPanel() {
     }
   };
 
-  // Carousel card media: images up to 5 MB, videos up to 16 MB (WhatsApp limits).
+  // Carousel card media: images up to 5 MB; videos are compressed in the browser to under 16 MB.
   const uploadCarouselMedia = async (file: File): Promise<string | null> => {
     const kind = mediaKind(file.name);
     if (!kind) { toast.error("Use a JPG or PNG image, or an MP4 video"); return null; }
-    if (file.size > (kind === "image" ? CAROUSEL_LIMITS.imageBytes : CAROUSEL_LIMITS.videoBytes)) {
-      toast.error(kind === "image" ? "Image too large (max 5 MB)" : "Video too large (max 16 MB)");
+    if (kind === "image" && file.size > CAROUSEL_LIMITS.imageBytes) {
+      toast.error("Image too large (max 5 MB)");
+      return null;
+    }
+    if (kind === "video" && file.size > WHATSAPP_VIDEO_INPUT_MAX_BYTES) {
+      toast.error("Video too large (pick one under 500 MB; it is compressed to 16 MB)");
       return null;
     }
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser();
       if (!authUser) throw new Error("Not signed in");
-      const ext = file.name.split(".").pop() || "bin";
+      let toUpload: Blob = file;
+      let ext = file.name.split(".").pop() || "bin";
+      if (kind === "video") {
+        toast.info("Compressing video to under 16 MB…");
+        toUpload = await encodeForWhatsApp(file);
+        ext = "mp4";
+        if (toUpload.size > WHATSAPP_VIDEO_MAX_BYTES) throw new Error("Video is still larger than 16 MB after compression. Please trim it.");
+      }
       const path = `${authUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-      const { error: upErr } = await supabase.storage.from("whatsapp-media").upload(path, file, { contentType: file.type, cacheControl: "3600" });
+      const { error: upErr } = await supabase.storage.from("whatsapp-media").upload(path, toUpload, { contentType: kind === "video" ? "video/mp4" : file.type, cacheControl: "3600" });
       if (upErr) throw upErr;
       return supabase.storage.from("whatsapp-media").getPublicUrl(path).data.publicUrl;
     } catch (e: any) {
@@ -420,6 +447,8 @@ export default function WhatsAppTemplatesPanel() {
         </div>
       </div>
 
+      <WhatsAppVideosSection />
+
       <div className="flex flex-wrap gap-2">
         <Select value={filterStatus} onValueChange={setFilterStatus}>
           <SelectTrigger className="w-[48%] sm:w-40">
@@ -682,7 +711,7 @@ export default function WhatsAppTemplatesPanel() {
                       onClick={() => fileInputRef.current?.click()}
                     >
                       <Upload className={`h-4 w-4 mr-2 ${mediaUploading ? "animate-pulse" : ""}`} />
-                      {mediaUploading ? "Uploading..." : "Choose file (PDF up to 72 MB, video 16 MB, image 5 MB)"}
+                      {mediaUploading ? "Uploading..." : "Choose file (PDF up to 72 MB, video auto-compressed to 16 MB, image 5 MB)"}
                     </Button>
                     {form.mediaUrl && (
                       <p className="text-[11px] text-muted-foreground break-all">Uploaded: {form.mediaUrl}</p>
