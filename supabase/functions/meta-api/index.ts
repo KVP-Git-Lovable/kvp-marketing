@@ -13,6 +13,7 @@ import { resolveAdSetPromotion, isInstantFormGoal } from '../_shared/metaAdSetGo
 import { validateLeadForm, buildLeadFormPayload, buildLeadStorySpec, type LeadFormInput } from '../_shared/meta-leadforms.ts';
 import { syncLeadsForAd } from '../_shared/meta-leads-sync.ts';
 import { explainLeadError, leadFormIdOf } from '../_shared/meta-lead-fields.ts';
+import { pickAdSetPageId } from '../_shared/meta-ad-set-page.ts';
 
 const GRAPH = 'https://graph.facebook.com/v19.0';
 
@@ -797,7 +798,7 @@ serve(async (req) => {
           if (!campaignRow) continue;
 
           const adSetsResp = await graph(`/${c.id}/adsets`, accessToken, {
-            params: { fields: 'id,name,status,effective_status,daily_budget,lifetime_budget,optimization_goal,billing_event,bid_strategy,bid_amount,start_time,end_time,targeting' },
+            params: { fields: 'id,name,status,effective_status,daily_budget,lifetime_budget,optimization_goal,billing_event,bid_strategy,bid_amount,start_time,end_time,targeting,promoted_object' },
           });
           for (const ms of adSetsResp.data || []) {
             const metaGeo = ms.targeting?.geo_locations || {};
@@ -825,6 +826,8 @@ serve(async (req) => {
               start_at: ms.start_time || null,
               end_at: ms.end_time || null,
               last_synced_at: now,
+              // The Page a lead ad promotes; only set when Meta reports one so a saved value is never wiped.
+              ...(ms.promoted_object?.page_id ? { page_id: String(ms.promoted_object.page_id) } : {}),
             };
             const { data: existingSet } = await supabase.from('meta_ad_sets').select('id').eq('meta_ad_set_id', ms.id).maybeSingle();
             let adSetRowId: string | null = existingSet?.id ?? null;
@@ -1333,9 +1336,31 @@ serve(async (req) => {
       const formId = String((ad.creative as { lead_form_id?: string } | null)?.lead_form_id || '');
       if (!formId) return json({ error: 'This ad has no lead form' }, 400);
       const { data: adSet } = await supabase.from('meta_ad_sets').select('page_id').eq('id', ad.ad_set_id).maybeSingle();
-      if (!adSet?.page_id) return json({ error: 'This ad set has no Facebook Page on record' }, 400);
+      let pageId: string | null = adSet?.page_id ? String(adSet.page_id) : null;
+      if (!pageId) {
+        // Imported from Ads Manager: ask Meta which Page this ad set / ad uses, then remember it.
+        let promotedObject: { page_id?: unknown } | null = null;
+        let creativeSpec: { page_id?: unknown } | null = null;
+        try {
+          const { data: row } = await supabase.from('meta_ad_sets').select('meta_ad_set_id').eq('id', ad.ad_set_id).maybeSingle();
+          if (row?.meta_ad_set_id) promotedObject = (await graph(`/${row.meta_ad_set_id}`, accessToken, { params: { fields: 'promoted_object' } }))?.promoted_object ?? null;
+        } catch (_) { /* try the next source */ }
+        if (!pickAdSetPageId({ promotedObject })) {
+          try {
+            creativeSpec = (await graph(`/${ad.meta_ad_id}`, accessToken, { params: { fields: 'creative{object_story_spec}' } }))?.creative?.object_story_spec ?? null;
+          } catch (_) { /* try the next source */ }
+        }
+        let defaultPageId: string | null = null;
+        if (!pickAdSetPageId({ promotedObject, creativeSpec }) && connection?.default_page_id) {
+          const { data: dp } = await supabase.from('meta_pages').select('page_id').eq('id', connection.default_page_id).limit(1).maybeSingle();
+          defaultPageId = dp?.page_id ?? null;
+        }
+        pageId = pickAdSetPageId({ promotedObject, creativeSpec, defaultPageId });
+        if (pageId) await supabase.from('meta_ad_sets').update({ page_id: pageId }).eq('id', ad.ad_set_id);
+      }
+      if (!pageId) return json({ error: 'Could not find the Facebook Page for this ad set. Sync Pages and re-sync Ads.' }, 400);
       try {
-        const { token } = await leadPageToken(String(adSet.page_id));
+        const { token } = await leadPageToken(pageId);
         return json({ success: true, ...(await syncLeadsForAd(supabase, token, { id: ad.id, meta_ad_id: ad.meta_ad_id, lead_form_id: formId })) });
       } catch (e) {
         return json({ error: explainLeadError(e instanceof Error ? e.message : String(e)) }, 400);
