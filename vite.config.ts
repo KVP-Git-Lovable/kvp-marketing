@@ -74,6 +74,11 @@ export default defineConfig(({ mode }) => ({
       injectRegister: null,
     })
   ].filter(Boolean),
+  // ffmpeg.wasm starts its own worker from inside the package; pre-bundling moves the package and the
+  // worker is never found, so video compression hangs in the dev/preview server.
+  optimizeDeps: {
+    exclude: ["@ffmpeg/ffmpeg", "@ffmpeg/util"],
+  },
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "./src"),

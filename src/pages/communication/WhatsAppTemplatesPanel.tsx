@@ -84,6 +84,7 @@ export default function WhatsAppTemplatesPanel() {
   const [showAll, setShowAll] = useState(true);
   const [form, setForm] = useState(initialForm);
   const [mediaUploading, setMediaUploading] = useState(false);
+  const [mediaStatus, setMediaStatus] = useState("");
   const [mediaTab, setMediaTab] = useState<"url" | "upload">("url");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -112,9 +113,9 @@ export default function WhatsAppTemplatesPanel() {
       let toUpload: Blob = file;
       let ext = file.name.split(".").pop() || "bin";
       if (isVideo) {
-        toast.info("Compressing video to under 16 MB…");
-        toUpload = await encodeForWhatsApp(file);
+        toUpload = await encodeForWhatsApp(file, setMediaStatus);
         ext = "mp4";
+        setMediaStatus("Uploading…");
       }
       const path = `${authUser.id}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
       const { error: upErr } = await supabase.storage.from("whatsapp-media").upload(path, toUpload, {
@@ -129,6 +130,7 @@ export default function WhatsAppTemplatesPanel() {
       toast.error(e?.message || "Upload failed");
     } finally {
       setMediaUploading(false);
+      setMediaStatus("");
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
@@ -711,7 +713,7 @@ export default function WhatsAppTemplatesPanel() {
                       onClick={() => fileInputRef.current?.click()}
                     >
                       <Upload className={`h-4 w-4 mr-2 ${mediaUploading ? "animate-pulse" : ""}`} />
-                      {mediaUploading ? "Uploading..." : "Choose file (PDF up to 72 MB, video auto-compressed to 16 MB, image 5 MB)"}
+                      {mediaUploading ? (mediaStatus || "Uploading...") : "Choose file (PDF up to 72 MB, video auto-compressed to 16 MB, image 5 MB)"}
                     </Button>
                     {form.mediaUrl && (
                       <p className="text-[11px] text-muted-foreground break-all">Uploaded: {form.mediaUrl}</p>

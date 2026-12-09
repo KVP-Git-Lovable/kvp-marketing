@@ -16,14 +16,45 @@ async function getFfmpeg() {
       const [{ FFmpeg }, { toBlobURL }] = await Promise.all([import("@ffmpeg/ffmpeg"), import("@ffmpeg/util")]);
       const ff = new FFmpeg();
       ff.on("log", ({ message }: any) => logListener?.(message));
-      await ff.load({
+      const load = ff.load({
         coreURL: await toBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.js`, "text/javascript"),
         wasmURL: await toBlobURL(`${FFMPEG_CORE_BASE}/ffmpeg-core.wasm`, "application/wasm"),
       });
+      // Never leave the screen waiting forever if the encoder cannot start in this browser.
+      await Promise.race([
+        load,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("The video encoder could not start. Refresh the page and try again, or use another browser.")), 120000)),
+      ]);
       return ff;
     })().catch((e) => { ffmpegPromise = null; throw e; });
   }
   return ffmpegPromise;
+}
+
+/** The video's length in seconds, read from its header; null when the browser cannot tell. */
+export function readVideoDuration(file: File): Promise<number | null> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement("video");
+    const done = (d: number | null) => { URL.revokeObjectURL(url); resolve(d); };
+    v.preload = "metadata";
+    v.onloadedmetadata = () => done(Number.isFinite(v.duration) && v.duration > 0 ? v.duration : null);
+    v.onerror = () => done(null);
+    setTimeout(() => done(null), 10000);
+    v.src = url;
+  });
+}
+
+/** First-pass bitrates sized to the video's length, so long videos fit in one pass instead of two. */
+export function initialBitrates(durationSec: number | null): { videoBps: number; audioBps: number } {
+  const maxVideo = 1100000;
+  const audio = 96000;
+  if (!durationSec) return { videoBps: maxVideo, audioBps: audio };
+  const totalBps = Math.floor((WHATSAPP_VIDEO_MAX_BYTES * 0.85 * 8) / durationSec);
+  const audioBps = Math.min(audio, Math.max(16000, Math.floor(totalBps * 0.12)));
+  const videoBps = Math.min(maxVideo, totalBps - audioBps);
+  if (videoBps < 24000) throw new Error("This video is too long to fit within WhatsApp's 16 MB limit. Please trim it and try again.");
+  return { videoBps, audioBps };
 }
 
 /**
@@ -33,15 +64,18 @@ async function getFfmpeg() {
 export async function encodeForWhatsApp(file: File, onProgress?: (msg: string) => void): Promise<Blob> {
   const { fetchFile } = await import("@ffmpeg/util");
   logListener = (m) => {
-    if (m.includes("frame=") || m.includes("size=")) onProgress?.(m.trim().slice(0, 80));
+    const t = m.match(/time=(\d\d:\d\d:\d\d)/);
+    if (t) onProgress?.(`Compressing video… ${t[1]} done`);
   };
+  onProgress?.("Preparing encoder…");
   const ff = await getFfmpeg();
+  const duration = await readVideoDuration(file);
   const inputName = "in.mp4";
   const outputName = "out.mp4";
   await ff.writeFile(inputName, await fetchFile(file));
   const baseArgs = [
     "-i", inputName,
-    "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1",
+    "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "baseline", "-level", "3.1",
     "-pix_fmt", "yuv420p",
     "-vf", "scale='if(gt(iw,ih),min(1280,iw),-2)':'if(gt(iw,ih),-2,min(1280,ih))',fps=30",
     "-c:a", "aac", "-ac", "1", "-ar", "44100",
@@ -49,10 +83,9 @@ export async function encodeForWhatsApp(file: File, onProgress?: (msg: string) =
     "-y",
   ];
   try {
-    let videoBps = 1100000;
-    let audioBps = 96000;
-    let maxrate = 1400000;
-    let bufsize = 2800000;
+    let { videoBps, audioBps } = initialBitrates(duration);
+    let maxrate = Math.floor(videoBps * 1.2);
+    let bufsize = maxrate * 2;
     for (let attempt = 0; attempt < 4; attempt++) {
       const exitCode = await ff.exec([
         ...baseArgs, "-b:v", String(videoBps), "-b:a", String(audioBps),

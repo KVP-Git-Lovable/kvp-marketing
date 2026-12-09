@@ -68,7 +68,7 @@ export function WhatsAppVideosSection() {
       try {
         toUpload = await encodeForWhatsApp(file, (m) => {
           // Throttle log spam — only surface phase-style messages
-          if (m.includes("frame=") || m.includes("size=") || m.includes("adjusting compression")) setProgressMsg(m.trim().slice(0, 80));
+          setProgressMsg(m);
         });
         setProgressMsg(`Normalized → ${(toUpload.size / 1024 / 1024).toFixed(2)} MB`);
       } catch (err: any) {
