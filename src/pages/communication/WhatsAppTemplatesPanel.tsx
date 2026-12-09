@@ -87,8 +87,12 @@ export default function WhatsAppTemplatesPanel() {
 
   const handleMediaUpload = async (file: File) => {
     if (!file) return;
-    if (file.size > 16 * 1024 * 1024) {
-      toast.error("File too large (max 16 MB)");
+    // WhatsApp's own limits: documents (PDF) up to 72 MB here, videos 16 MB, images 5 MB.
+    const isPdf = file.type === "application/pdf" || /\.pdf$/i.test(file.name);
+    const isVideo = file.type.startsWith("video/");
+    const limitMb = isPdf ? 72 : isVideo ? 16 : 5;
+    if (file.size > limitMb * 1024 * 1024) {
+      toast.error(`${isPdf ? "PDF" : isVideo ? "Video" : "Image"} too large (max ${limitMb} MB)`);
       return;
     }
     setMediaUploading(true);
@@ -678,7 +682,7 @@ export default function WhatsAppTemplatesPanel() {
                       onClick={() => fileInputRef.current?.click()}
                     >
                       <Upload className={`h-4 w-4 mr-2 ${mediaUploading ? "animate-pulse" : ""}`} />
-                      {mediaUploading ? "Uploading..." : "Choose file (image / video / PDF, max 16 MB)"}
+                      {mediaUploading ? "Uploading..." : "Choose file (PDF up to 72 MB, video 16 MB, image 5 MB)"}
                     </Button>
                     {form.mediaUrl && (
                       <p className="text-[11px] text-muted-foreground break-all">Uploaded: {form.mediaUrl}</p>
