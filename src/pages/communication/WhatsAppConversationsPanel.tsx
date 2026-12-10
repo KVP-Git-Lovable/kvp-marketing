@@ -13,6 +13,8 @@ import { Send, MessageSquare, Search, User } from "lucide-react";
 import { toast } from "sonner";
 import { formatDistanceToNow, format } from "date-fns";
 import WhatsAppRequestsPanel from "./WhatsAppRequestsPanel";
+import { last10 } from "@/lib/journeyAnalytics";
+import { filterConversations, groupConversations, threadFor, type ConvMessage } from "@/lib/whatsappConversations";
 
 interface Retailer {
   id: string;
@@ -45,20 +47,59 @@ interface WhatsAppTemplate {
 export default function WhatsAppConversationsPanel() {
   const queryClient = useQueryClient();
   const [search, setSearch] = useState("");
-  const [selectedRetailerId, setSelectedRetailerId] = useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [messageBody, setMessageBody] = useState("");
   const [templateId, setTemplateId] = useState<string>("none");
 
-  const { data: retailers = [] } = useQuery({
-    queryKey: ["whatsapp-conv-retailers", search],
+  // Every retailer / lead with a phone, used to name the chats and to open a chat from the Requests tab.
+  const { data: people = [] } = useQuery({
+    queryKey: ["whatsapp-conv-people"],
     queryFn: async () => {
-      let query = supabase.from("retailers").select("id, name, phone").not("phone", "is", null).limit(50);
-      if (search.trim()) query = query.ilike("name", `%${search.trim()}%`);
-      const { data, error } = await query;
-      if (error) throw error;
-      return data as Retailer[];
+      const [r, c] = await Promise.all([
+        supabase.from("retailers").select("id, name, phone").not("phone", "is", null).limit(2000),
+        supabase.from("marketing_contacts").select("id, name, phone").not("phone", "is", null).limit(5000),
+      ]);
+      return [
+        ...((r.data || []) as Retailer[]).map((x) => ({ ...x, kind: "retailer" as const })),
+        ...((c.data || []) as Retailer[]).map((x) => ({ ...x, kind: "lead" as const })),
+      ];
     },
   });
+
+  // Every message the number has sent or received, saved by the WhatsApp webhooks.
+  const { data: allMessages = [] } = useQuery({
+    queryKey: ["whatsapp-all-messages"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("whatsapp_messages")
+        .select("id, direction, from_number, to_number, body, status, created_at, retailer_id")
+        .order("created_at", { ascending: false })
+        .limit(2000);
+      if (error) throw error;
+      return data as ConvMessage[];
+    },
+    refetchInterval: 15000,
+  });
+
+  const names = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const p of people) { const k = last10(p.phone); if (k && p.name && (!m.has(k) || p.kind === "retailer")) m.set(k, p.name); }
+    return m;
+  }, [people]);
+  const conversations = useMemo(() => filterConversations(groupConversations(allMessages, names), search), [allMessages, names, search]);
+  const selectedConv = useMemo(
+    () => groupConversations(allMessages, names).find((c) => c.key === selectedKey) || null,
+    [allMessages, names, selectedKey],
+  );
+  const selectedRetailer = useMemo(
+    () => (selectedKey ? people.find((p) => p.kind === "retailer" && last10(p.phone) === selectedKey) || null : null),
+    [people, selectedKey],
+  );
+  const messages = useMemo(() => (selectedKey ? threadFor(allMessages, selectedKey) : []), [allMessages, selectedKey]);
+  const openFromRequests = (retailerId: string) => {
+    const r = people.find((p) => p.kind === "retailer" && p.id === retailerId);
+    if (r) setSelectedKey(last10(r.phone));
+  };
 
   const { data: templates = [] } = useQuery({
     queryKey: ["whatsapp-templates-approved"],
@@ -73,35 +114,14 @@ export default function WhatsAppConversationsPanel() {
     },
   });
 
-  const { data: messages = [] } = useQuery({
-    queryKey: ["whatsapp-messages", selectedRetailerId],
-    enabled: !!selectedRetailerId,
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("whatsapp_messages")
-        .select("id, direction, body, status, created_at")
-        .eq("retailer_id", selectedRetailerId!)
-        .order("created_at", { ascending: true })
-        .limit(100);
-      if (error) throw error;
-      return data as WhatsAppMessage[];
-    },
-    refetchInterval: 15000,
-  });
-
-  const selectedRetailer = useMemo(
-    () => retailers.find((r) => r.id === selectedRetailerId) || null,
-    [retailers, selectedRetailerId],
-  );
-
   const { data: insights } = useQuery({
-    queryKey: ["whatsapp-retailer-insights", selectedRetailerId],
-    enabled: !!selectedRetailerId,
+    queryKey: ["whatsapp-retailer-insights", selectedRetailer?.id],
+    enabled: !!selectedRetailer,
     queryFn: async (): Promise<RetailerInsights> => {
       const { count: messageCount } = await supabase
-        .from("whatsapp_messages").select("id", { count: "exact", head: true }).eq("retailer_id", selectedRetailerId!);
+        .from("whatsapp_messages").select("id", { count: "exact", head: true }).eq("retailer_id", selectedRetailer!.id);
       const { data: orders } = await supabase
-        .from("orders").select("total_amount, created_at").eq("retailer_id", selectedRetailerId!).order("created_at", { ascending: false });
+        .from("orders").select("total_amount, created_at").eq("retailer_id", selectedRetailer!.id).order("created_at", { ascending: false });
       const totalSpent = (orders || []).reduce((sum, o) => sum + (Number(o.total_amount) || 0), 0);
       return {
         messageCount: messageCount || 0,
@@ -114,16 +134,18 @@ export default function WhatsAppConversationsPanel() {
 
   const sendMutation = useMutation({
     mutationFn: async () => {
-      if (!selectedRetailerId) throw new Error("Select a retailer first");
+      if (!selectedConv) throw new Error("Select a conversation first");
       const { data: { session } } = await supabase.auth.getSession();
-      const payload: Record<string, unknown> = { retailer_id: selectedRetailerId };
+      // Retailers keep using the original sender; everyone else goes through whatsapp-reply.
+      const fn = selectedRetailer ? "whatsapp-send" : "whatsapp-reply";
+      const payload: Record<string, unknown> = selectedRetailer ? { retailer_id: selectedRetailer.id } : { phone: selectedConv.phone };
       if (templateId !== "none") {
         payload.template_id = templateId;
       } else {
         if (!messageBody.trim()) throw new Error("Enter a message");
         payload.body = messageBody.trim();
       }
-      const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/whatsapp-send`, {
+      const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/${fn}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${session?.access_token}` },
         body: JSON.stringify(payload),
@@ -135,7 +157,7 @@ export default function WhatsAppConversationsPanel() {
     onSuccess: () => {
       setMessageBody("");
       setTemplateId("none");
-      queryClient.invalidateQueries({ queryKey: ["whatsapp-messages", selectedRetailerId] });
+      queryClient.invalidateQueries({ queryKey: ["whatsapp-all-messages"] });
       toast.success("Message sent");
     },
     onError: (e: Error) => toast.error(e.message),
@@ -145,7 +167,7 @@ export default function WhatsAppConversationsPanel() {
     <div className="space-y-4">
       <div>
         <h2 className="text-lg font-semibold">WhatsApp Conversations</h2>
-        <p className="text-xs text-muted-foreground">Send messages to retailers and review recent WhatsApp activity.</p>
+        <p className="text-xs text-muted-foreground">Every WhatsApp chat on this number, with replies.</p>
       </div>
 
       <Tabs defaultValue="conversations">
@@ -154,7 +176,7 @@ export default function WhatsAppConversationsPanel() {
           <TabsTrigger value="requests">Requests</TabsTrigger>
         </TabsList>
         <TabsContent value="requests" className="mt-3">
-          <WhatsAppRequestsPanel onViewConversation={setSelectedRetailerId} />
+          <WhatsAppRequestsPanel onViewConversation={openFromRequests} />
         </TabsContent>
         <TabsContent value="conversations" className="mt-3">
 
@@ -165,27 +187,31 @@ export default function WhatsAppConversationsPanel() {
               <Search className="h-3.5 w-3.5 absolute left-2.5 top-2.5 text-muted-foreground" />
               <Input
                 className="pl-8 h-9"
-                placeholder="Search retailers..."
+                placeholder="Search name or number..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
             </div>
             <ScrollArea className="h-[22rem]">
               <div className="space-y-1">
-                {retailers.length === 0 ? (
-                  <p className="text-xs text-muted-foreground text-center py-6">No retailers found</p>
+                {conversations.length === 0 ? (
+                  <p className="text-xs text-muted-foreground text-center py-6">No conversations yet</p>
                 ) : (
-                  retailers.map((r) => (
+                  conversations.map((c) => (
                     <button
-                      key={r.id}
+                      key={c.key}
                       type="button"
-                      onClick={() => setSelectedRetailerId(r.id)}
+                      onClick={() => setSelectedKey(c.key)}
                       className={`w-full text-left px-2.5 py-2 rounded-md text-sm transition-colors ${
-                        selectedRetailerId === r.id ? "bg-primary/10 text-primary" : "hover:bg-muted"
+                        selectedKey === c.key ? "bg-primary/10 text-primary" : "hover:bg-muted"
                       }`}
                     >
-                      <div className="font-medium truncate">{r.name}</div>
-                      <div className="text-[11px] text-muted-foreground">{r.phone}</div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-medium truncate">{c.name || c.phone}</span>
+                        <span className="text-[10px] text-muted-foreground shrink-0">{formatDistanceToNow(new Date(c.lastAt), { addSuffix: true })}</span>
+                      </div>
+                      {c.name && <div className="text-[11px] text-muted-foreground">{c.phone}</div>}
+                      <div className="text-[11px] text-muted-foreground truncate">{c.lastDirection === "outbound" ? "You: " : ""}{c.lastBody}</div>
                     </button>
                   ))
                 )}
@@ -196,16 +222,16 @@ export default function WhatsAppConversationsPanel() {
 
         <Card>
           <CardContent className="p-3 flex flex-col h-[26rem]">
-            {!selectedRetailer ? (
+            {!selectedConv ? (
               <div className="flex-1 flex flex-col items-center justify-center text-muted-foreground">
                 <MessageSquare className="h-10 w-10 mb-2 opacity-50" />
-                <p className="text-sm">Select a retailer to view conversation</p>
+                <p className="text-sm">Select a conversation to view it</p>
               </div>
             ) : (
               <>
                 <div className="border-b pb-2 mb-2">
-                  <p className="font-medium text-sm">{selectedRetailer.name}</p>
-                  <p className="text-xs text-muted-foreground">{selectedRetailer.phone}</p>
+                  <p className="font-medium text-sm">{selectedConv.name || selectedConv.phone}</p>
+                  <p className="text-xs text-muted-foreground">{selectedConv.phone}</p>
                 </div>
                 <ScrollArea className="flex-1">
                   <div className="space-y-2 pr-2">
@@ -282,8 +308,13 @@ export default function WhatsAppConversationsPanel() {
             <div className="flex items-center gap-2 text-sm font-medium">
               <User className="h-4 w-4" /> Customer Insights
             </div>
-            {!selectedRetailer ? (
-              <p className="text-xs text-muted-foreground">Select a retailer to see insights</p>
+            {!selectedConv ? (
+              <p className="text-xs text-muted-foreground">Select a conversation to see insights</p>
+            ) : !selectedRetailer ? (
+              <div className="space-y-3 text-sm">
+                <div><p className="text-[11px] uppercase text-muted-foreground">Contact</p><p className="font-medium">{selectedConv.name || "Not in your contacts"}</p></div>
+                <div><p className="text-[11px] uppercase text-muted-foreground">Total Messages</p><p className="font-medium">{selectedConv.count}</p></div>
+              </div>
             ) : (
               <div className="space-y-3 text-sm">
                 <div>
