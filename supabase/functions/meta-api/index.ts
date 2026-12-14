@@ -6,7 +6,7 @@ const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Expose-Headers': 'x-meta-api-build',
-  'X-Meta-Api-Build': 'lead-port-2026-12-04',
+  'X-Meta-Api-Build': 'ad-set-page-2026-12-14',
 };
 
 import { resolveAdSetPromotion, isInstantFormGoal } from '../_shared/metaAdSetGoals.ts';
