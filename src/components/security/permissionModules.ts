@@ -702,6 +702,14 @@ export const PERMISSION_MODULES: PermissionModule[] = [
           { name: 'comm_agentic_marketing_settings', label: 'Edit Guardrails' },
         ]
       },
+      {
+        name: 'comm_signals',
+        label: 'Triggers & Signals',
+        subFeatures: [
+          { name: 'comm_signals_view', label: 'View Triggers & Signals Tab' },
+          { name: 'comm_signals_run', label: 'Run Signal Searches' },
+        ]
+      },
     ]
   },
 ];
