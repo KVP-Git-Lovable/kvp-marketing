@@ -15,6 +15,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { getRunSignals, listRuns, listSaved, runSignals, setSignalState } from "./api";
 import type { Reliability, SignalRow, SignalRunRow } from "./types";
+import SkinTrendsPanel from "./SkinTrendsPanel";
 
 const COMPOSE_DRAFT_KEY = "agenticMarketingComposeDraft"; // same hand-off Agentic Marketing already reads
 const EXAMPLES = [
@@ -92,7 +93,7 @@ function SignalList({ signals, loading, onChanged, empty }: { signals: SignalRow
   return <div className="space-y-3">{signals.map((s) => <SignalCard key={s.id} s={s} onChanged={onChanged} />)}</div>;
 }
 
-export default function SignalsTab() {
+function NewsSignals() {
   const qc = useQueryClient();
   const [prompt, setPrompt] = useState("");
   const [days, setDays] = useState("auto");
@@ -102,7 +103,7 @@ export default function SignalsTab() {
   const [notes, setNotes] = useState<string[]>([]);
   const [tab, setTab] = useState("search");
 
-  const runs = useQuery({ queryKey: ["signal-runs"], queryFn: listRuns });
+  const runs = useQuery({ queryKey: ["signal-runs"], queryFn: async () => (await listRuns()).filter((r) => r.filters?.mode !== "skin_trends") });
   const current = useQuery({ queryKey: ["signal-run", runId], queryFn: () => getRunSignals(runId!), enabled: !!runId });
   const saved = useQuery({ queryKey: ["signals-saved"], queryFn: listSaved });
   const refresh = () => { qc.invalidateQueries({ queryKey: ["signal-run"] }); qc.invalidateQueries({ queryKey: ["signals-saved"] }); };
@@ -209,6 +210,21 @@ export default function SignalsTab() {
           ))}
         </TabsContent>
       </Tabs>
+    </div>
+  );
+}
+
+export default function SignalsTab() {
+  const [mode, setMode] = useState<"news" | "skin">("news");
+  return (
+    <div className="space-y-4">
+      <div className="inline-flex rounded-md border p-0.5 text-sm">
+        {([["news", "News signals"], ["skin", "Skin trends"]] as const).map(([id, label]) => (
+          <button key={id} type="button" onClick={() => setMode(id)}
+            className={`rounded px-3 py-1.5 ${mode === id ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted"}`}>{label}</button>
+        ))}
+      </div>
+      {mode === "news" ? <NewsSignals /> : <SkinTrendsPanel />}
     </div>
   );
 }

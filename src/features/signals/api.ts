@@ -1,12 +1,12 @@
 import { supabase } from "@/integrations/supabase/client";
-import type { RunInput, RunResult, SignalRow, SignalRunRow, SignalState } from "./types";
+import type { RunInput, RunResult, SignalRow, SignalRunRow, SignalState, TrendRow, TrendRunInput } from "./types";
 
 // The two tables are new, so the generated database types don't know them yet.
 // deno-lint-ignore no-explicit-any
 const db = supabase as any;
 
-export async function runSignals(input: RunInput): Promise<RunResult> {
-  const { data, error } = await supabase.functions.invoke("signals", { body: { action: "run", ...input } });
+async function invokeSignals(action: string, input: object): Promise<RunResult> {
+  const { data, error } = await supabase.functions.invoke("signals", { body: { action, ...input } });
   if (error) {
     let msg = (data as { error?: string } | null)?.error ?? error.message ?? "Search failed";
     try {
@@ -17,6 +17,20 @@ export async function runSignals(input: RunInput): Promise<RunResult> {
   }
   if (data?.error) throw new Error(data.error);
   return data as RunResult;
+}
+
+export const runSignals = (input: RunInput) => invokeSignals("run", input);
+export const runSkinTrends = (input: TrendRunInput) => invokeSignals("run_trends", input);
+
+export async function getRunTrends(runId: string): Promise<TrendRow[]> {
+  const { data, error } = await db.from("signal_trends").select("*").eq("run_id", runId).order("rank", { ascending: true });
+  if (error) throw new Error(error.message);
+  return (data ?? []) as TrendRow[];
+}
+
+export async function setTrendState(id: string, state: SignalState): Promise<void> {
+  const { error } = await db.from("signal_trends").update({ state }).eq("id", id);
+  if (error) throw new Error(error.message);
 }
 
 export async function listRuns(): Promise<SignalRunRow[]> {

@@ -195,3 +195,161 @@ export function mergeAndRank(signals: Array<RawSignal & { published: string | nu
   }
   return out.sort((a, b) => b.score - a.score).slice(0, max);
 }
+
+/* ======================= Skin trends (Mangalore / Karnataka) =======================
+ * Aggregate, public, non-personal. No usernames, handles, contacts or profile links are ever
+ * kept; every trend is a topic with counts, not a person. */
+
+export type Tone = "worried" | "frustrated" | "neutral" | "positive";
+export type RegionConfidence = "mangalore" | "karnataka" | "india";
+export type Direction = "rising" | "steady" | "falling";
+
+export const SKIN_CONFIG = {
+  // Verified reachable. `local` feeds are Mangaluru-specific, so their stories count as Mangalore.
+  feeds: [
+    { source: "The Hindu Mangaluru", url: "https://www.thehindu.com/news/cities/Mangalore/feeder/default.rss", local: true },
+    { source: "The Hindu Health", url: "https://www.thehindu.com/sci-tech/health/feeder/default.rss", local: false },
+    { source: "The Hindu Life & Style", url: "https://www.thehindu.com/life-and-style/feeder/default.rss", local: false },
+    { source: "ET HealthWorld", url: "https://health.economictimes.indiatimes.com/rss/topstories", local: false },
+    { source: "Indian Express Health", url: "https://indianexpress.com/section/lifestyle/health/feed/", local: false },
+    { source: "Hindustan Times Health", url: "https://www.hindustantimes.com/feeds/rss/lifestyle/health/rssfeed.xml", local: false },
+  ],
+  topics: {
+    "Acne & breakouts": ["acne", "pimple", "breakout", "breakouts"],
+    "Pigmentation & dark spots": ["pigmentation", "dark spot", "dark spots", "melasma", "dark circle", "dark circles", "uneven skin tone"],
+    "Hair fall & scalp": ["hair fall", "hairfall", "hair loss", "alopecia", "dandruff", "scalp"],
+    "Fungal & skin infections": ["fungal", "ringworm", "tinea", "scabies", "skin infection", "skin infections", "itching"],
+    "Eczema, dryness & rashes": ["eczema", "dry skin", "dermatitis", "psoriasis", "rash", "rashes"],
+    "Sun protection & tan": ["sunscreen", "sunburn", "sun tan", "suntan", "sun protection", "uv rays", "uv index"],
+    "Laser, peels & facials": ["laser", "chemical peel", "facial", "botox", "filler", "skin treatment", "cosmetic procedure", "dermatologist", "skin clinic"],
+    "Skin care & glow": ["skincare", "skin care", "skin glow", "glowing skin", "moisturiser", "moisturizer", "serum", "bridal skin", "pre-wedding"],
+  } as Record<string, string[]>,
+  placeMangalore: ["mangalore", "mangaluru", "dakshina kannada", "udupi", "manipal", "karavali", "coastal karnataka", "kasaragod"],
+  placeKarnataka: ["karnataka", "bengaluru", "bangalore", "mysuru", "mysore", "hubballi", "hubli", "belagavi", "kannada"],
+  maxArticlesToRead: 24,
+  maxTrends: 10,
+};
+
+const SKIN_PERSON_PATTERNS = [
+  /\b(names?|list|profiles?|phone|mobile|contact|e-?mail|whatsapp|handles?|accounts?|usernames?)\b.*\b(of|for)\b.*\b(people|persons?|patients?|women|men|girls|boys|users|individuals|customers)\b.*\b(with|having|suffering|who (have|has|are|posted|comment))\b.*\b(skin|acne|pimples?|pigmentation|eczema|hair|rash|infection)/is,
+  /\b(who|which people|which users)\b.*\b(posted|commented|talking|suffering|has|have)\b.*\b(skin|acne|pimples?|pigmentation|eczema|hair fall|rash)/is,
+  /\b(find|get|give|collect|scrape|extract)\b.*\b(patients?|people|users|persons?|individuals)\b.*\b(skin|acne|pimples?|pigmentation|eczema|hair fall)/is,
+];
+
+/** Refuses requests that try to identify or contact individuals who have skin conditions. */
+export function skinGuardrailReason(prompt: string): string | null {
+  const text = String(prompt || "");
+  if (guardrailReason(text) || SKIN_PERSON_PATTERNS.some((re) => re.test(text))) {
+    return "Skin trends are measured in aggregate from public articles and posts. This tool does not identify, list or contact individuals who have skin problems. Ask about topics, regions or seasons instead, for example: which skin concerns are rising in Mangalore this month.";
+  }
+  return null;
+}
+
+/** Removes anything that points at a person: @handles, links, emails, phone numbers. */
+export function stripIdentity(text: string): string {
+  return String(text || "")
+    .replace(/https?:\/\/\S+|www\.\S+/gi, "")
+    .replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "")
+    .replace(/(^|[\s(])[@#]\w[\w.]*/g, "$1")
+    .replace(/\b(?:u|r)\/[\w-]+/gi, "")
+    .replace(/(?:\+?\d[\d\s().-]{7,}\d)/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+/** Which tracked skin topics does this text mention? Whole-word match. */
+export function skinTopicsIn(text: string, topics = SKIN_CONFIG.topics): string[] {
+  const hay = String(text || "").toLowerCase();
+  const has = (kw: string) => new RegExp(`(^|[^a-z])${kw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}([^a-z]|$)`).test(hay);
+  return Object.entries(topics).filter(([, kws]) => kws.some(has)).map(([name]) => name);
+}
+
+export function regionConfidence(text: string, fromLocalFeed = false): RegionConfidence {
+  const hay = String(text || "").toLowerCase();
+  if (fromLocalFeed || SKIN_CONFIG.placeMangalore.some((p) => hay.includes(p))) return "mangalore";
+  if (SKIN_CONFIG.placeKarnataka.some((p) => hay.includes(p))) return "karnataka";
+  return "india";
+}
+
+export function sentimentCounts(tones: Tone[]): Record<Tone, number> {
+  const c: Record<Tone, number> = { worried: 0, frustrated: 0, neutral: 0, positive: 0 };
+  for (const t of tones) if (t in c) c[t]++;
+  return c;
+}
+
+/** Compares the newer half of the window with the older half. Needs at least 4 mentions to call a direction. */
+export function trendDirection(dates: Array<string | null>, days: number, now = Date.now()): Direction {
+  const dated = dates.filter((d): d is string => !!d).map((d) => new Date(d).getTime()).filter((n) => !isNaN(n));
+  if (dated.length < 4) return "steady";
+  const mid = now - (days * 86400_000) / 2;
+  const recent = dated.filter((t) => t >= mid).length, older = dated.length - recent;
+  if (recent >= older * 1.5 + 1) return "rising";
+  if (older >= recent * 1.5 + 1) return "falling";
+  return "steady";
+}
+
+/** Calendar-based season note for the Mangalore coast. Pure knowledge, no outside call. */
+export function seasonNote(topic: string, month: number): string {
+  const monsoon = month >= 6 && month <= 9, summer = month >= 3 && month <= 5, cool = month === 12 || month <= 2, post = month === 10 || month === 11;
+  const t = topic.toLowerCase();
+  if (t.includes("fungal")) return monsoon ? "Monsoon humidity on the coast raises fungal and skin infections." : post ? "Post-monsoon dampness can still keep fungal problems high." : "Fungal problems usually ease outside the monsoon months.";
+  if (t.includes("sun")) return summer ? "Summer UV and heat on the coast drive sun protection and tan concerns." : monsoon ? "Cloud cover hides UV; sunscreen messaging still applies." : "UV stays moderate; steady reminders work better than urgency.";
+  if (t.includes("eczema")) return cool ? "Cooler, drier months worsen dryness and eczema." : monsoon ? "Damp weather can flare rashes and eczema." : "Heat and sweat can trigger rashes.";
+  if (t.includes("acne")) return summer || monsoon ? "Heat, sweat and humidity commonly worsen breakouts." : "Breakouts follow stress, diet and seasonal change.";
+  if (t.includes("hair")) return post ? "Post-monsoon is a common hair-fall season." : monsoon ? "Humidity and scalp infections push hair-fall queries up." : "Hair-fall interest is steady through the year.";
+  if (t.includes("pigment")) return summer ? "Summer sun intensifies pigmentation and dark spots." : "Post-summer pigmentation correction is commonly sought.";
+  if (t.includes("laser") || t.includes("glow")) return month === 11 || month === 12 || month <= 2 || month === 4 || month === 5 ? "Wedding season raises interest in facials, laser and bridal glow." : "Treatment interest is steady outside the wedding season.";
+  return "";
+}
+
+export interface TrendLabel {
+  topic: string; tone: Tone; published: string | null; link: string; domain: string; evidence: string;
+  region: RegionConfidence; angle?: string; why?: string;
+}
+export interface Trend {
+  topic: string; direction: Direction; mentions: number; tone: Record<Tone, number>; region: RegionConfidence; local_mentions: number;
+  examples: string[]; sources: Array<{ link: string; domain: string; published: string | null }>;
+  why_now: string; campaign_angle: string; score: number; reliability: Reliability; reliability_reason: string;
+}
+
+const REGION_RANK: Record<RegionConfidence, number> = { mangalore: 3, karnataka: 2, india: 1 };
+
+export function scoreTrend(t: Pick<Trend, "mentions" | "region" | "sources">, now = Date.now(), tiers = SIGNALS_CONFIG.publisherTiers): { score: number; reliability: Reliability; reason: string } {
+  let score = 0; const why: string[] = [];
+  if (t.mentions >= 8) { score += 30; why.push(`${t.mentions} mentions`); } else if (t.mentions >= 4) { score += 20; why.push(`${t.mentions} mentions`); } else if (t.mentions >= 2) { score += 10; why.push(`only ${t.mentions} mentions`); } else why.push("a single mention");
+  const distinct = new Set(t.sources.map((s) => s.domain)).size;
+  if (distinct >= 3) { score += 25; why.push(`${distinct} independent sources`); } else if (distinct === 2) { score += 15; why.push("2 independent sources"); } else why.push("one source");
+  if (t.sources.some((s) => publisherTier(s.domain, tiers) === "high")) { score += 10; why.push("major publisher"); }
+  const newest = Math.max(0, ...t.sources.map((s) => (s.published ? new Date(s.published).getTime() : 0)));
+  if (newest) { const age = (now - newest) / 86400_000; if (age <= 7) { score += 20; why.push("published in the last week"); } else if (age <= 30) { score += 10; why.push("published in the last month"); } }
+  if (t.region === "mangalore") { score += 15; why.push("Mangalore-specific"); } else if (t.region === "karnataka") { score += 10; why.push("Karnataka-specific"); } else { score += 3; why.push("not region-specific"); }
+  score = Math.min(100, score);
+  if (t.mentions < 3) score = Math.min(score, 44); // a tiny sample is never better than Low
+  return { score, reliability: score >= 70 ? "high" : score >= 45 ? "medium" : "low", reason: why.join("; ") };
+}
+
+/** Groups verified labels by topic, counts them in code and ranks. */
+export function buildTrends(labels: TrendLabel[], days: number, now = Date.now(), max = SKIN_CONFIG.maxTrends): Trend[] {
+  const month = new Date(now).getUTCMonth() + 1;
+  const groups = new Map<string, TrendLabel[]>();
+  for (const l of labels) groups.set(l.topic, [...(groups.get(l.topic) || []), l]);
+  const out: Trend[] = [];
+  for (const [topic, arr] of groups) {
+    const sorted = [...arr].sort((a, b) => (b.published || "").localeCompare(a.published || ""));
+    const sources = sorted.map((a) => ({ link: a.link, domain: a.domain, published: a.published }))
+      .filter((s, i, all) => all.findIndex((x) => x.link === s.link) === i).slice(0, 6);
+    const region = arr.reduce<RegionConfidence>((best, a) => (REGION_RANK[a.region] > REGION_RANK[best] ? a.region : best), "india");
+    const base = { topic, mentions: new Set(arr.map((a) => a.link)).size, region, sources };
+    const r = scoreTrend(base, now);
+    const lead = sorted.find((a) => a.angle) ?? sorted[0];
+    const season = seasonNote(topic, month);
+    out.push({
+      topic, direction: trendDirection(arr.map((a) => a.published), days, now), mentions: base.mentions,
+      tone: sentimentCounts(arr.map((a) => a.tone)), region, local_mentions: arr.filter((a) => a.region === "mangalore").length,
+      examples: sorted.slice(0, 2).map((a) => stripIdentity(a.evidence)), sources,
+      why_now: [lead?.why, season].filter(Boolean).join(" "), campaign_angle: lead?.angle ?? "",
+      score: r.score, reliability: r.reliability, reliability_reason: r.reason,
+    });
+  }
+  return out.sort((a, b) => b.score - a.score || b.mentions - a.mentions).slice(0, max);
+}

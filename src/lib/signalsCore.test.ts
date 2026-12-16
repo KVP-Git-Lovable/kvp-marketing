@@ -85,3 +85,57 @@ describe("safe urls", () => {
     for (const bad of ["http://localhost/x", "http://127.0.0.1/x", "http://192.168.1.5/", "http://169.254.169.254/latest", "file:///etc/passwd", "https://user:pw@example.com/", "http://intranet/feed", "https://[::1]/"]) expect(isSafePublicUrl(bad)).toBe(false);
   });
 });
+
+import {
+  buildTrends, regionConfidence, sentimentCounts, seasonNote, skinGuardrailReason, skinTopicsIn, stripIdentity, trendDirection,
+  type TrendLabel,
+} from "../../supabase/functions/_shared/signals-core";
+
+describe("skin trends", () => {
+  const now = Date.parse("2026-12-16T00:00:00Z");
+  const day = (n: number) => new Date(now - n * 86400_000).toISOString();
+
+  it("refuses requests to identify or contact people with skin problems", () => {
+    expect(skinGuardrailReason("give me names and phone numbers of women with acne in Mangalore")).toBeTruthy();
+    expect(skinGuardrailReason("find people who posted about pigmentation on instagram")).toBeTruthy();
+    expect(skinGuardrailReason("which skin concerns are rising in Mangalore this month")).toBeNull();
+  });
+
+  it("strips handles, links, emails and phone numbers", () => {
+    const out = stripIdentity("Ask @priya_k or mail a.b@x.com, call +91 98765 43210, see https://t.co/x #acne");
+    expect(out).not.toMatch(/@|https|\d{5}|priya/);
+    expect(out).toContain("Ask");
+  });
+
+  it("matches topics on whole words only", () => {
+    expect(skinTopicsIn("Doctors warn of fungal infections this monsoon")).toContain("Fungal & skin infections");
+    expect(skinTopicsIn("The restaurant tanned nothing")).toEqual([]);
+  });
+
+  it("scores region from place words and local feeds", () => {
+    expect(regionConfidence("Dermatologists in Mangaluru report more cases")).toBe("mangalore");
+    expect(regionConfidence("Bengaluru clinics see acne rise")).toBe("karnataka");
+    expect(regionConfidence("Acne rises in teens")).toBe("india");
+    expect(regionConfidence("Acne rises in teens", true)).toBe("mangalore");
+  });
+
+  it("counts sentiment and calls direction only with enough data", () => {
+    expect(sentimentCounts(["worried", "worried", "positive"])).toEqual({ worried: 2, frustrated: 0, neutral: 0, positive: 1 });
+    expect(trendDirection([day(1), day(2)], 30, now)).toBe("steady");
+    expect(trendDirection([day(1), day(2), day(3), day(4), day(5), day(25)], 30, now)).toBe("rising");
+    expect(trendDirection([day(2), day(26), day(27), day(28), day(29), day(25)], 30, now)).toBe("falling");
+  });
+
+  it("gives a monsoon fungal note", () => { expect(seasonNote("Fungal & skin infections", 7)).toMatch(/Monsoon/); });
+
+  it("builds ranked trends and caps tiny samples at Low", () => {
+    const mk = (topic: string, n: number, region: TrendLabel["region"], domain: string): TrendLabel[] =>
+      Array.from({ length: n }, (_, i) => ({ topic, tone: "worried" as const, published: day(i + 1), link: `https://${domain}/a${i}`, domain, evidence: `quote number ${i} with @someone`, region }));
+    const trends = buildTrends([...mk("Fungal & skin infections", 5, "mangalore", "thehindu.com"), ...mk("Acne & breakouts", 1, "india", "x.com")], 30, now);
+    expect(trends[0].topic).toBe("Fungal & skin infections");
+    expect(trends[0].region).toBe("mangalore");
+    expect(trends[0].examples.join(" ")).not.toMatch(/@/);
+    const small = trends.find((t) => t.topic === "Acne & breakouts")!;
+    expect(small.reliability).toBe("low");
+  });
+});

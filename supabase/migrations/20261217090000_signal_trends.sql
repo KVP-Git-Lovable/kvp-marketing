@@ -1,0 +1,39 @@
+-- Skin trends mode for Triggers & Signals. One new table; nothing existing is touched.
+-- Holds aggregate topic trends only: no usernames, handles, contacts or profile links.
+-- Needs 20261216090000_signals.sql (signal_runs) first. Safe to run twice.
+
+create table if not exists public.signal_trends (
+  id uuid primary key default gen_random_uuid(),
+  run_id uuid not null references public.signal_runs(id) on delete cascade,
+  rank int not null,
+  topic text not null,
+  direction text not null check (direction in ('rising','steady','falling')),
+  mentions int not null default 0,
+  tone jsonb not null default '{}'::jsonb,
+  region text not null check (region in ('mangalore','karnataka','india')),
+  local_mentions int not null default 0,
+  examples jsonb not null default '[]'::jsonb,
+  sources jsonb not null default '[]'::jsonb,
+  why_now text,
+  campaign_angle text,
+  score int not null default 0,
+  reliability text not null check (reliability in ('high','medium','low')),
+  reliability_reason text,
+  state text not null default 'new' check (state in ('new','saved','dismissed')),
+  created_at timestamptz not null default now()
+);
+create index if not exists signal_trends_run_idx on public.signal_trends (run_id, rank);
+create index if not exists signal_trends_state_idx on public.signal_trends (state, created_at desc);
+
+alter table public.signal_trends enable row level security;
+drop policy if exists "signal_trends_select_authenticated" on public.signal_trends;
+create policy "signal_trends_select_authenticated" on public.signal_trends
+  for select to authenticated using (auth.role() = 'authenticated');
+drop policy if exists "signal_trends_update_admin" on public.signal_trends;
+create policy "signal_trends_update_admin" on public.signal_trends
+  for update using (is_system_admin(auth.uid()));
+
+grant select, update on public.signal_trends to authenticated;
+grant all on public.signal_trends to service_role;
+
+notify pgrst, 'reload schema';
