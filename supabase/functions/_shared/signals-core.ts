@@ -25,7 +25,7 @@ export const SIGNALS_CONFIG = {
   // Google News RSS is deliberately not used: its feed terms limit it to personal, non-commercial use.
   publisherTiers: {
     high: ["economictimes.indiatimes.com", "business-standard.com", "livemint.com", "thehindu.com", "thehindubusinessline.com", "reuters.com", "financialexpress.com", "moneycontrol.com", "bloomberg.com", "indianexpress.com", "ndtv.com", "hindustantimes.com", "timesofindia.indiatimes.com"],
-    medium: ["inc42.com", "yourstory.com", "indianretailer.com", "outlookbusiness.com", "afaqs.com", "exchange4media.com", "entrackr.com", "business-standard.com"],
+    medium: ["inc42.com", "yourstory.com", "indianretailer.com", "outlookbusiness.com", "dermatologytimes.com", "afaqs.com", "exchange4media.com", "entrackr.com", "business-standard.com"],
   } as { high: string[]; medium: string[] },
   maxArticlesToRead: 24,
   maxSignals: 10,
@@ -214,6 +214,22 @@ export const SKIN_CONFIG = {
     { source: "Indian Express Health", url: "https://indianexpress.com/section/lifestyle/health/feed/", local: false },
     { source: "Hindustan Times Health", url: "https://www.hindustantimes.com/feeds/rss/lifestyle/health/rssfeed.xml", local: false },
   ],
+  // Public blogs and writing. Medium and WordPress.com are not on the trusted list, so blogs add
+  // mentions but can never lift a trend above Medium reliability on their own.
+  blogFeeds: [
+    { source: "Medium: skincare", url: "https://medium.com/feed/tag/skincare", local: false },
+    { source: "Medium: dermatology", url: "https://medium.com/feed/tag/dermatology", local: false },
+    { source: "Medium: acne", url: "https://medium.com/feed/tag/acne", local: false },
+    { source: "Medium: skincare India", url: "https://medium.com/feed/tag/skincare-india", local: false },
+    { source: "Medium: Mangalore", url: "https://medium.com/feed/tag/mangalore", local: true },
+    { source: "WordPress: skincare", url: "https://wordpress.com/tag/skincare/feed/", local: false },
+    { source: "WordPress: Indian skincare", url: "https://wordpress.com/tag/indian-skincare/feed/", local: false },
+    { source: "WordPress: ayurveda", url: "https://wordpress.com/tag/ayurveda/feed/", local: false },
+    { source: "WordPress: Mangalore", url: "https://wordpress.com/tag/mangalore/feed/", local: true },
+    { source: "WordPress: Karnataka", url: "https://wordpress.com/tag/karnataka/feed/", local: false },
+    { source: "Dermatology Times", url: "https://www.dermatologytimes.com/rss", local: false },
+    { source: "Womansera", url: "https://www.womansera.com/feed/", local: false },
+  ],
   topics: {
     "Acne & breakouts": ["acne", "pimple", "breakout", "breakouts"],
     "Pigmentation & dark spots": ["pigmentation", "dark spot", "dark spots", "melasma", "dark circle", "dark circles", "uneven skin tone"],
@@ -304,11 +320,12 @@ export function seasonNote(topic: string, month: number): string {
 
 export interface TrendLabel {
   topic: string; tone: Tone; published: string | null; link: string; domain: string; evidence: string;
-  region: RegionConfidence; angle?: string; why?: string;
+  region: RegionConfidence; angle?: string; why?: string; kind?: "news" | "blog";
 }
 export interface Trend {
   topic: string; direction: Direction; mentions: number; tone: Record<Tone, number>; region: RegionConfidence; local_mentions: number;
   examples: string[]; sources: Array<{ link: string; domain: string; published: string | null }>;
+  mix: { news: number; blog: number };
   why_now: string; campaign_angle: string; score: number; reliability: Reliability; reliability_reason: string;
 }
 
@@ -325,6 +342,8 @@ export function scoreTrend(t: Pick<Trend, "mentions" | "region" | "sources">, no
   if (t.region === "mangalore") { score += 15; why.push("Mangalore-specific"); } else if (t.region === "karnataka") { score += 10; why.push("Karnataka-specific"); } else { score += 3; why.push("not region-specific"); }
   score = Math.min(100, score);
   if (t.mentions < 3) score = Math.min(score, 44); // a tiny sample is never better than Low
+  // blogs and unknown sites alone can never reach High: some source must be on the trusted list
+  if (!t.sources.some((s) => publisherTier(s.domain, tiers) !== "unknown")) { score = Math.min(score, 69); why.push("no trusted publisher among the sources"); }
   return { score, reliability: score >= 70 ? "high" : score >= 45 ? "medium" : "low", reason: why.join("; ") };
 }
 
@@ -345,6 +364,7 @@ export function buildTrends(labels: TrendLabel[], days: number, now = Date.now()
     const season = seasonNote(topic, month);
     out.push({
       topic, direction: trendDirection(arr.map((a) => a.published), days, now), mentions: base.mentions,
+      mix: { news: new Set(arr.filter((a) => a.kind !== "blog").map((a) => a.link)).size, blog: new Set(arr.filter((a) => a.kind === "blog").map((a) => a.link)).size },
       tone: sentimentCounts(arr.map((a) => a.tone)), region, local_mentions: arr.filter((a) => a.region === "mangalore").length,
       examples: sorted.slice(0, 2).map((a) => stripIdentity(a.evidence)), sources,
       why_now: [lead?.why, season].filter(Boolean).join(" "), campaign_angle: lead?.angle ?? "",

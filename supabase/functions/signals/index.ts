@@ -15,7 +15,7 @@ const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Expose-Headers": "x-signals-build",
-  "x-signals-build": "signals-2026-12-17",
+  "x-signals-build": "signals-2026-12-18",
 };
 const GATEWAY_URL = "https://ai.gateway.lovable.dev/v1/chat/completions";
 const MODEL = "google/gemini-3-flash-preview";
@@ -274,10 +274,12 @@ async function runTrendsAction(db: any, userId: string, body: Row) {
     const topicNames = asked.length ? asked : Object.keys(SKIN_CONFIG.topics);
     const terms = topicNames.flatMap((n) => SKIN_CONFIG.topics[n]);
 
-    const fetched = await Promise.all(SKIN_CONFIG.feeds.map(async (f) => {
+    const allFeeds = [...SKIN_CONFIG.feeds.map((f) => ({ ...f, kind: "news" as const })), ...SKIN_CONFIG.blogFeeds.map((f) => ({ ...f, kind: "blog" as const }))];
+    const fetched = await Promise.all(allFeeds.map(async (f) => {
       const xml = await fetchText(f.url, 3_000_000);
-      return { feed: f, items: xml ? parseFeed(xml, f.source).map((i) => ({ ...i, local: f.local })) : null };
+      return { feed: f, items: xml ? parseFeed(xml, f.source) : null };
     }));
+    const blogLinks = new Set(fetched.flatMap((x) => (x.feed.kind === "blog" ? (x.items ?? []).map((i) => i.link) : [])));
     const failed = fetched.filter((x) => !x.items).map((x) => x.feed.source);
     const localLinks = new Set(fetched.flatMap((x) => (x.feed.local ? (x.items ?? []).map((i) => i.link) : [])));
     const all = dedupeItems(withinDays(fetched.flatMap((x) => x.items ?? []), days));
@@ -312,20 +314,21 @@ async function runTrendsAction(db: any, userId: string, body: Row) {
       labels.push({
         topic: String(l.topic), tone: String(l.tone) as Tone, published: a.item.published, link: a.item.link, domain: a.item.domain,
         evidence: String(l.evidence).slice(0, 400), region: regionConfidence(`${a.item.title} ${a.text}`, localLinks.has(a.item.link)),
+        kind: blogLinks.has(a.item.link) ? "blog" : "news",
         angle: l.campaign_angle ? String(l.campaign_angle).slice(0, 300) : undefined, why: l.why_now ? String(l.why_now).slice(0, 300) : undefined,
       });
     }
 
     const trends = buildTrends(labels, days);
-    const notes: string[] = ["Phase A reads published news and health coverage. Public comments (YouTube etc.) are not included yet, so tone here is the tone of coverage, not of individual people."];
+    const notes: string[] = ["This reads published news, health coverage and public blogs. Comments (YouTube etc.) are not included yet, so tone here is the tone of the writing, not of individual people."];
     if (failed.length) notes.push(`Could not read: ${failed.join(", ")}.`);
     if (!trends.length) notes.push("No verified skin trends matched. Try a wider time window or different wording.");
-    const stats = { feeds: SKIN_CONFIG.feeds.length, feeds_failed: failed.length, articles_scanned: all.length, articles_read: articles.length, pages_read: articles.filter((a) => a.fromPage).length, claimed, dropped_unverified: dropped, shown: trends.length, days };
+    const stats = { feeds: allFeeds.length, feeds_failed: failed.length, articles_scanned: all.length, articles_read: articles.length, pages_read: articles.filter((a) => a.fromPage).length, claimed, dropped_unverified: dropped, shown: trends.length, days };
 
     if (trends.length) {
       const { error } = await db.from("signal_trends").insert(trends.map((t, i) => ({
         run_id: run.id, rank: i + 1, topic: t.topic, direction: t.direction, mentions: t.mentions, tone: t.tone, region: t.region,
-        local_mentions: t.local_mentions, examples: t.examples, sources: t.sources, why_now: t.why_now, campaign_angle: t.campaign_angle,
+        local_mentions: t.local_mentions, mix: t.mix, examples: t.examples, sources: t.sources, why_now: t.why_now, campaign_angle: t.campaign_angle,
         score: t.score, reliability: t.reliability, reliability_reason: t.reliability_reason,
       })));
       if (error) throw new HttpError(500, error.message);

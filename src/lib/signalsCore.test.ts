@@ -138,4 +138,18 @@ describe("skin trends", () => {
     const small = trends.find((t) => t.topic === "Acne & breakouts")!;
     expect(small.reliability).toBe("low");
   });
+
+  it("counts the news/blog mix and caps blog-only trends below High", () => {
+    const blog: TrendLabel[] = Array.from({ length: 9 }, (_, i) => ({
+      topic: "Acne & breakouts", tone: "worried" as const, published: day(i + 1), link: `https://site${i % 4}.medium.com/p${i}`, domain: `site${i % 4}.medium.com`,
+      evidence: "a quote", region: "mangalore" as const, kind: "blog" as const,
+    }));
+    const [t] = buildTrends(blog, 30, now);
+    expect(t.mix).toEqual({ news: 0, blog: 9 });
+    expect(t.score).toBeLessThanOrEqual(69);
+    expect(t.reliability).not.toBe("high");
+    const withNews = buildTrends([...blog, { ...blog[0], link: "https://www.thehindu.com/x", domain: "thehindu.com", kind: "news" }], 30, now)[0];
+    expect(withNews.mix).toEqual({ news: 1, blog: 9 });
+    expect(withNews.score).toBeGreaterThan(t.score);
+  });
 });

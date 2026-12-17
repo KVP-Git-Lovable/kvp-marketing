@@ -12,6 +12,7 @@ create table if not exists public.signal_trends (
   tone jsonb not null default '{}'::jsonb,
   region text not null check (region in ('mangalore','karnataka','india')),
   local_mentions int not null default 0,
+  mix jsonb not null default '{}'::jsonb,
   examples jsonb not null default '[]'::jsonb,
   sources jsonb not null default '[]'::jsonb,
   why_now text,
@@ -25,6 +26,7 @@ create table if not exists public.signal_trends (
 create index if not exists signal_trends_run_idx on public.signal_trends (run_id, rank);
 create index if not exists signal_trends_state_idx on public.signal_trends (state, created_at desc);
 
+alter table public.signal_trends add column if not exists mix jsonb not null default '{}'::jsonb;
 alter table public.signal_trends enable row level security;
 drop policy if exists "signal_trends_select_authenticated" on public.signal_trends;
 create policy "signal_trends_select_authenticated" on public.signal_trends

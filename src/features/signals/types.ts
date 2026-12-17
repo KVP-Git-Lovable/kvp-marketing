@@ -25,7 +25,7 @@ export type Direction = "rising" | "steady" | "falling";
 export type Tone = "worried" | "frustrated" | "neutral" | "positive";
 export interface TrendRow {
   id: string; run_id: string; rank: number; topic: string; direction: Direction; mentions: number;
-  tone: Record<Tone, number>; region: "mangalore" | "karnataka" | "india"; local_mentions: number;
+  tone: Record<Tone, number>; region: "mangalore" | "karnataka" | "india"; local_mentions: number; mix?: { news: number; blog: number };
   examples: string[]; sources: SignalSource[]; why_now: string | null; campaign_angle: string | null;
   score: number; reliability: Reliability; reliability_reason: string | null; state: SignalState; created_at: string;
 }

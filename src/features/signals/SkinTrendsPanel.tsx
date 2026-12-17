@@ -66,6 +66,7 @@ function TrendCard({ t, onChanged }: { t: TrendRow; onChanged: () => void }) {
             <p className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
               #{t.rank}
               <span className="inline-flex items-center gap-1"><MapPin className="h-3 w-3" />{REGION_LABEL[t.region]}{t.local_mentions ? ` · ${t.local_mentions} local` : ""}</span>
+              {t.mix && <span>{t.mix.news} news · {t.mix.blog} blog{t.mix.blog === 1 ? "" : "s"}</span>}
             </p>
             <h3 className="text-base font-semibold leading-snug">{t.topic}</h3>
             <p className={`inline-flex items-center gap-1 text-sm font-medium ${d.cls}`}><d.Icon className="h-4 w-4" />{d.label} · {t.mentions} mention{t.mentions === 1 ? "" : "s"}</p>
