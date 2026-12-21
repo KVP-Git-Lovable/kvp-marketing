@@ -16,16 +16,16 @@ import type { BuzzRow, BuzzScope, Platform, Reliability } from "./types";
 
 const COMPOSE_DRAFT_KEY = "agenticMarketingComposeDraft";
 const EXAMPLES = [
-  "Wedding announcements and bridal trends that people are posting about",
-  "Skin and hair concerns celebrities and doctors are talking about on social media",
-  "Bridal skin care and pre-wedding glow trends",
+  "FMCG companies announcing hiring or new roles on LinkedIn",
+  "Packaged food and personal-care brands posting about price changes or launches",
+  "Revenue and expansion announcements by South Indian consumer brands",
 ];
 const RELIABILITY_STYLE: Record<Reliability, string> = {
   high: "bg-emerald-100 text-emerald-800 border-emerald-200",
   medium: "bg-amber-100 text-amber-800 border-amber-200",
   low: "bg-slate-100 text-slate-700 border-slate-200",
 };
-const REGION_LABEL = { mangalore: "Mangalore", karnataka: "Karnataka", india: "India-wide" } as const;
+const REGION_LABEL = { mangalore: "Mangalore", udupi: "Udupi", karnataka: "Karnataka", south_india: "South India", india: "India-wide" } as const;
 const PLATFORM_LABEL: Record<Platform, string> = { instagram: "Instagram", linkedin: "LinkedIn", facebook: "Facebook", x: "X (Twitter)", youtube: "YouTube", whatsapp: "WhatsApp", none: "No platform named" };
 
 function BuzzCard({ b, onChanged }: { b: BuzzRow; onChanged: () => void }) {
@@ -88,7 +88,7 @@ function BuzzCard({ b, onChanged }: { b: BuzzRow; onChanged: () => void }) {
 export default function SocialBuzzPanel() {
   const qc = useQueryClient();
   const [prompt, setPrompt] = useState("");
-  const [scope, setScope] = useState<BuzzScope>("both");
+  const scope: BuzzScope = "both"; // ignored for FMCG: topics come from the FMCG list
   const [days, setDays] = useState("30");
   const [platform, setPlatform] = useState("all");
   const [runId, setRunId] = useState<string | null>(null);
@@ -105,7 +105,7 @@ export default function SocialBuzzPanel() {
       <div>
         <h1 className="flex items-center gap-2 text-lg font-bold tracking-tight md:text-2xl"><Megaphone className="h-6 w-6 text-primary" /> Social buzz, as reported by news</h1>
         <p className="max-w-3xl text-sm text-muted-foreground">
-          Finds wedding and skin-concern stories where a published article says a post was made on Instagram, LinkedIn, Facebook and similar
+          Finds FMCG, hiring and revenue stories where a published article says a post was made on Instagram, LinkedIn, Facebook and similar
           platforms, and tags that platform as the source. It reads news sites only. It never visits the platforms, and it does not collect names,
           handles, phone numbers or emails. Requests to find individuals are refused.
         </p>
@@ -118,17 +118,6 @@ export default function SocialBuzzPanel() {
             {EXAMPLES.map((ex) => <button key={ex} type="button" onClick={() => setPrompt(ex)} className="rounded-full border px-3 py-1 text-xs text-muted-foreground hover:bg-muted">{ex}</button>)}
           </div>
           <div className="grid gap-3 sm:grid-cols-2 md:max-w-xl">
-            <div className="space-y-1">
-              <Label className="text-xs">Topics</Label>
-              <Select value={scope} onValueChange={(v) => setScope(v as BuzzScope)}>
-                <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="both">Weddings and skin concerns</SelectItem>
-                  <SelectItem value="weddings">Weddings only</SelectItem>
-                  <SelectItem value="skin">Skin concerns only</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
             <div className="space-y-1">
               <Label className="text-xs">Time window</Label>
               <Select value={days} onValueChange={setDays}>

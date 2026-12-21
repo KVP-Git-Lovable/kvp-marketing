@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   dedupeItems, guardrailReason, isSafePublicUrl, htmlToText, mergeAndRank, parseFeed, pickCandidates, publisherTier, quoteInText, withinDays,
-  classifyBusiness, candidatesFrom, extractPublishedContacts, homeDomainOf, parseSearchResults, buildSearchRequest, robotsAllows, searchQueries, MARKET_CONFIG,
+  REGION_TIERS, FMCG_CONFIG, FMCG_MARKET, skinTopicsIn as topicsIn, classifyBusiness, candidatesFrom, extractPublishedContacts, homeDomainOf, parseSearchResults, buildSearchRequest, robotsAllows, searchQueries, MARKET_CONFIG,
   type FeedItem, type RawSignal,
 } from "../../supabase/functions/_shared/signals-core";
 
@@ -118,6 +118,13 @@ describe("skin trends", () => {
     expect(regionConfidence("Bengaluru clinics see acne rise")).toBe("karnataka");
     expect(regionConfidence("Acne rises in teens")).toBe("india");
     expect(regionConfidence("Acne rises in teens", true)).toBe("mangalore");
+  });
+
+  it("separates Udupi and South India from Mangalore, Karnataka and India", () => {
+    expect(regionConfidence("Manipal dermatologists see rise in acne")).toBe("udupi");
+    expect(regionConfidence("Skin clinics in Chennai and Kerala expand")).toBe("south_india");
+    expect(regionConfidence("Udupi and Mangaluru clinics")).toBe("mangalore");
+    expect(REGION_TIERS).toEqual(["mangalore", "udupi", "karnataka", "south_india", "india"]);
   });
 
   it("counts sentiment and calls direction only with enough data", () => {
@@ -255,5 +262,20 @@ describe("skin market map", () => {
     expect(r.emails).toEqual(["info@glowskin.in"]);
     expect(r.phones).toEqual(["+91 824 2456789"]);
     expect(r.leaders[0]).toMatchObject({ name: "Dr. Asha Rao" });
+  });
+});
+
+describe("FMCG mode", () => {
+  it("tags FMCG topics, hiring and revenue", () => {
+    const hits = topicsIn("Company posts 12% revenue growth and announces hiring of 200 sales staff after a price hike", FMCG_CONFIG.topics);
+    expect(hits).toEqual(expect.arrayContaining(["Revenue & margins", "Hiring & layoffs", "Price hikes & input costs"]));
+  });
+  it("builds South India queries and classifies an FMCG maker", () => {
+    expect(searchQueries(["spices manufacturer"], ["Chennai"], 5, new Set(), FMCG_MARKET.suffix)).toEqual(["spices manufacturer in Chennai South India"]);
+    const c = classifyBusiness("Sri Ganesh Spices is a spices and masala manufacturer. Our factory in Mysuru, Karnataka produces snacks and packaged food. Our brands are sold across South India by distributors.", "Sri Ganesh Spices", "fmcg");
+    expect(c.keep).toBe(true);
+    expect(c.type).toBe("manufacturer");
+    expect(c.treatments).toEqual(expect.arrayContaining(["spices", "snacks"]));
+    expect(classifyBusiness("Glow Skin Clinic Mangaluru laser acne", "", "fmcg").keep).toBe(false);
   });
 });

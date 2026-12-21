@@ -13,13 +13,13 @@ import { listMarket, runMarketMap, setMarketState } from "./api";
 import type { BizType, MarketRow } from "./types";
 
 // Same lists the edge function uses; the function ignores anything not on its own list.
-const CITIES = ["Mangaluru", "Udupi", "Manipal", "Puttur", "Mysuru", "Bengaluru", "Hubballi", "Belagavi", "Davanagere", "Shivamogga"];
-const TYPE_LABEL: Record<BizType, string> = { clinic: "Clinic", brand: "Skin-care brand", salon: "Salon or spa", other: "Other" };
+const CITIES = ["Mangaluru", "Udupi", "Bengaluru", "Mysuru", "Hubballi", "Chennai", "Coimbatore", "Kochi", "Hyderabad", "Vijayawada"];
+const TYPE_LABEL: Record<BizType, string> = { manufacturer: "Manufacturer", retailer: "Retailer", distributor: "Distributor", clinic: "Clinic", brand: "Brand", salon: "Salon or spa", other: "Other" };
 const SIZE_LABEL = { small: "Small (estimate)", mid: "Mid (estimate)", large: "Large (estimate)" } as const;
 
 const csvCell = (v: string) => `"${v.replace(/"/g, '""')}"`;
 function toCsv(rows: MarketRow[]): string {
-  const head = ["Name", "Website", "Type", "City", "Treatments", "Doctors named", "Size (estimate)", "Address", "Emails", "Phones", "Leaders", "Source pages", "First seen", "Last seen"];
+  const head = ["Name", "Website", "Type", "City", "Products", "Doctor names", "Size (estimate)", "Address", "Emails", "Phones", "Leaders", "Source pages", "First seen", "Last seen"];
   const body = rows.map((r) => [
     r.name, `https://${r.domain}`, TYPE_LABEL[r.biz_type], r.city ?? "", r.treatments.join("; "), String(r.doctors), SIZE_LABEL[r.size_band], r.address ?? "",
     r.emails.join("; "), r.phones.join("; "), r.leaders.map((l) => `${l.name} (${l.title})`).join("; "), r.source_pages.join(" "),
@@ -31,7 +31,7 @@ function toCsv(rows: MarketRow[]): string {
 function download(rows: MarketRow[]) {
   const url = URL.createObjectURL(new Blob(["﻿" + toCsv(rows)], { type: "text/csv;charset=utf-8" }));
   const a = document.createElement("a");
-  a.href = url; a.download = `skin-market-map-${format(new Date(), "yyyy-MM-dd")}.csv`; a.click();
+  a.href = url; a.download = `fmcg-market-map-${format(new Date(), "yyyy-MM-dd")}.csv`; a.click();
   URL.revokeObjectURL(url);
 }
 
@@ -53,7 +53,7 @@ function BizCard({ r, onChanged }: { r: MarketRow; onChanged: () => void }) {
             <Badge variant="outline" title="Guessed from the website: doctors named and branch hints. Not a revenue figure.">{SIZE_LABEL[r.size_band]}</Badge>
           </div>
         </div>
-        {r.treatments.length > 0 && <p className="text-sm"><span className="font-medium">Treatments on its site: </span>{r.treatments.join(", ")}</p>}
+        {r.treatments.length > 0 && <p className="text-sm"><span className="font-medium">Products on its site: </span>{r.treatments.join(", ")}</p>}
         {r.doctors > 0 && <p className="text-xs text-muted-foreground">{r.doctors} doctor name{r.doctors === 1 ? "" : "s"} shown on the site.</p>}
         {r.leaders.length > 0 && <p className="text-sm"><span className="font-medium">Published team: </span>{r.leaders.map((l) => `${l.name}, ${l.title}`).join("; ")}</p>}
         <div className="text-sm text-muted-foreground">
@@ -99,10 +99,10 @@ export default function MarketMapPanel() {
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="flex items-center gap-2 text-lg font-bold tracking-tight md:text-2xl"><MapPinned className="h-6 w-6 text-primary" /> Skin market map: who offers what, in Karnataka</h1>
+        <h1 className="flex items-center gap-2 text-lg font-bold tracking-tight md:text-2xl"><MapPinned className="h-6 w-6 text-primary" /> FMCG market map: who makes, sells and distributes what, in South India</h1>
         <p className="max-w-3xl text-sm text-muted-foreground">
-          Lists skin clinics, skin-care brands and salons found by searching "{`<type> in <city>`}", then reading each business's own website. It shows what each
-          offers, how big it looks, and the contacts it publishes itself. It never visits Instagram, LinkedIn or Practo, and it holds no patient or individual data.
+          Lists FMCG makers, retailers and distributors found by searching "{`<type> in <city>`}", then reading each business's own website. It shows what each
+          offers, how big it looks, and the contacts it publishes itself. It never visits Instagram, LinkedIn or IndiaMART, and it holds no personal data.
           Sizes and types are guesses from the site, so treat every row as a lead to verify.
         </p>
       </div>
@@ -125,7 +125,7 @@ export default function MarketMapPanel() {
               <Select value={size} onValueChange={setSize}>
                 <SelectTrigger className="h-9"><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="9">9 (one city, every type)</SelectItem>
+                  <SelectItem value="10">10 (one city, every type)</SelectItem>
                   <SelectItem value="20">20</SelectItem>
                   <SelectItem value="40">40 (the most per run)</SelectItem>
                 </SelectContent>
@@ -135,7 +135,7 @@ export default function MarketMapPanel() {
           <div className="flex items-center gap-3">
             <Button onClick={() => run.mutate()} disabled={run.isPending}>
               {run.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <MapPinned className="mr-2 h-4 w-4" />}
-              {run.isPending ? "Searching and reading sites…" : "Find skin businesses"}
+              {run.isPending ? "Searching and reading sites…" : "Find FMCG businesses"}
             </Button>
             {run.isPending && <span className="text-xs text-muted-foreground">Can take up to two minutes. Searches already run in the last 60 days are skipped.</span>}
           </div>
@@ -154,7 +154,7 @@ export default function MarketMapPanel() {
             <SelectContent><SelectItem value="all">All</SelectItem>{(Object.keys(TYPE_LABEL) as BizType[]).map((t) => <SelectItem key={t} value={t}>{TYPE_LABEL[t]}</SelectItem>)}</SelectContent></Select>
         </div>
         <div className="space-y-1">
-          <Label className="text-xs">Treatment</Label>
+          <Label className="text-xs">Product</Label>
           <Select value={treatment} onValueChange={setTreatment}><SelectTrigger className="h-9 w-48"><SelectValue /></SelectTrigger>
             <SelectContent><SelectItem value="all">All</SelectItem>{allTreatments.map((t) => <SelectItem key={t} value={t}>{t}</SelectItem>)}</SelectContent></Select>
         </div>

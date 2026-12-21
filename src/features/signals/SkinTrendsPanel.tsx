@@ -16,8 +16,8 @@ import type { Direction, Reliability, Tone, TrendRow } from "./types";
 
 const COMPOSE_DRAFT_KEY = "agenticMarketingComposeDraft";
 const EXAMPLES = [
-  "Which skin concerns are rising in Mangalore this month?",
-  "What are people in Karnataka worried about for skin and hair this season?",
+  "Which FMCG topics, price hikes, hiring or revenue trends are rising in South India this month?",
+  "What are FMCG companies in Karnataka reporting about demand and costs?",
   "Fungal infections, acne and sun protection: what is trending on the coast?",
 ];
 const RELIABILITY_STYLE: Record<Reliability, string> = {
@@ -25,7 +25,7 @@ const RELIABILITY_STYLE: Record<Reliability, string> = {
   medium: "bg-amber-100 text-amber-800 border-amber-200",
   low: "bg-slate-100 text-slate-700 border-slate-200",
 };
-const REGION_LABEL = { mangalore: "Mangalore", karnataka: "Karnataka", india: "India-wide" } as const;
+const REGION_LABEL = { mangalore: "Mangalore", udupi: "Udupi", karnataka: "Karnataka", south_india: "South India", india: "India-wide" } as const;
 const TONE_STYLE: Record<Tone, string> = { worried: "bg-amber-400", frustrated: "bg-rose-400", neutral: "bg-slate-300", positive: "bg-emerald-400" };
 const DIRECTION: Record<Direction, { label: string; Icon: typeof ArrowUpRight; cls: string }> = {
   rising: { label: "Rising", Icon: ArrowUpRight, cls: "text-emerald-700" },
@@ -56,7 +56,7 @@ function TrendCard({ t, onChanged }: { t: TrendRow; onChanged: () => void }) {
   });
   const d = DIRECTION[t.direction];
   const total = Object.values(t.tone ?? {}).reduce((a, b) => a + b, 0);
-  const brief = `Skin-care campaign angle (${REGION_LABEL[t.region]}): ${t.topic}. ${t.campaign_angle ?? ""} ${t.why_now ?? ""}`.trim();
+  const brief = `FMCG sales angle (${REGION_LABEL[t.region]}): ${t.topic}. ${t.campaign_angle ?? ""} ${t.why_now ?? ""}`.trim();
   const copyText = [t.topic, `${d.label} · ${t.mentions} mentions · ${REGION_LABEL[t.region]}`, t.why_now, t.campaign_angle && `Angle: ${t.campaign_angle}`, ...t.sources.map((x) => x.link)].filter(Boolean).join("\n");
   return (
     <Card className={t.state === "dismissed" ? "opacity-50" : ""}>
@@ -120,10 +120,10 @@ export default function SkinTrendsPanel() {
   return (
     <div className="space-y-4">
       <div>
-        <h1 className="flex items-center gap-2 text-lg font-bold tracking-tight md:text-2xl"><Sparkles className="h-6 w-6 text-primary" /> Skin trends · Mangalore &amp; Karnataka</h1>
+        <h1 className="flex items-center gap-2 text-lg font-bold tracking-tight md:text-2xl"><Sparkles className="h-6 w-6 text-primary" /> FMCG trends · Mangalore to India</h1>
         <p className="max-w-3xl text-sm text-muted-foreground">
-          Shows which skin and hair concerns are being talked about in local and health news, whether coverage is worried or positive, and what
-          the season suggests. Results are counts of topics, never people: no names, handles or contact details are collected, and requests to
+          Shows which FMCG topics (prices and costs, distribution, revenue and margins, hiring, launches, retail expansion, regulation, supply chain) are
+          being reported in business news and public blogs, and whether coverage is worried or positive. Results are counts of topics, never people: no names, handles or contact details are collected, and requests to
           find individuals are refused.
         </p>
       </div>
@@ -149,7 +149,7 @@ export default function SkinTrendsPanel() {
           <div className="flex items-center gap-3">
             <Button onClick={() => run.mutate()} disabled={run.isPending}>
               {run.isPending ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Sparkles className="mr-2 h-4 w-4" />}
-              {run.isPending ? "Reading coverage…" : "Find skin trends"}
+              {run.isPending ? "Reading coverage…" : "Find FMCG trends"}
             </Button>
             {run.isPending && <span className="text-xs text-muted-foreground">Usually under a minute.</span>}
           </div>
@@ -158,7 +158,7 @@ export default function SkinTrendsPanel() {
       {notes.length > 0 && <Card className="border-dashed"><CardContent className="space-y-1 py-3 text-xs text-muted-foreground">{notes.map((n) => <p key={n}>{n}</p>)}</CardContent></Card>}
       {runId && (current.isLoading
         ? <div className="space-y-3">{[0, 1, 2].map((i) => <Skeleton key={i} className="h-40 w-full" />)}</div>
-        : !(current.data ?? []).length ? <p className="py-10 text-center text-sm text-muted-foreground">No verified skin trends for this search.</p>
+        : !(current.data ?? []).length ? <p className="py-10 text-center text-sm text-muted-foreground">No verified FMCG trends for this search.</p>
         : <div className="space-y-3">{current.data!.map((t) => <TrendCard key={t.id} t={t} onChanged={() => qc.invalidateQueries({ queryKey: ["signal-trends"] })} />)}</div>)}
     </div>
   );

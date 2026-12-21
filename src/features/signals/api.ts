@@ -20,8 +20,9 @@ async function invokeSignals(action: string, input: object): Promise<RunResult> 
 }
 
 export const runSignals = (input: RunInput) => invokeSignals("run", input);
-export const runSocialBuzz = (input: BuzzRunInput) => invokeSignals("run_buzz", input);
-export const runSkinTrends = (input: TrendRunInput) => invokeSignals("run_trends", input);
+// KVP Marketing runs the FMCG versions of the trend, buzz and market sections.
+export const runSocialBuzz = (input: BuzzRunInput) => invokeSignals("run_buzz", { ...input, domain: "fmcg" });
+export const runSkinTrends = (input: TrendRunInput) => invokeSignals("run_trends", { ...input, domain: "fmcg" });
 
 export async function getRunTrends(runId: string): Promise<TrendRow[]> {
   const { data, error } = await db.from("signal_trends").select("*").eq("run_id", runId).order("rank", { ascending: true });
@@ -68,10 +69,10 @@ export async function setBuzzState(id: string, state: SignalState): Promise<void
   if (error) throw new Error(error.message);
 }
 
-export const runMarketMap = (input: MarketRunInput) => invokeSignals("run_market_map", input);
+export const runMarketMap = (input: MarketRunInput) => invokeSignals("run_market_map", { ...input, domain: "fmcg" });
 
 export async function listMarket(): Promise<MarketRow[]> {
-  const { data, error } = await db.from("signal_market_businesses").select("*").neq("state", "removed").order("last_seen", { ascending: false }).limit(1000);
+  const { data, error } = await db.from("signal_market_businesses").select("*").eq("domain_kind", "fmcg").neq("state", "removed").order("last_seen", { ascending: false }).limit(1000);
   if (error) throw new Error(error.message);
   return (data ?? []) as MarketRow[];
 }

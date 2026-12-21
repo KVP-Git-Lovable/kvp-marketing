@@ -201,7 +201,7 @@ export function mergeAndRank(signals: Array<RawSignal & { published: string | nu
  * kept; every trend is a topic with counts, not a person. */
 
 export type Tone = "worried" | "frustrated" | "neutral" | "positive";
-export type RegionConfidence = "mangalore" | "karnataka" | "india";
+export type RegionConfidence = "mangalore" | "udupi" | "karnataka" | "south_india" | "india";
 export type Direction = "rising" | "steady" | "falling";
 
 export const SKIN_CONFIG = {
@@ -240,8 +240,10 @@ export const SKIN_CONFIG = {
     "Laser, peels & facials": ["laser", "chemical peel", "facial", "botox", "filler", "skin treatment", "cosmetic procedure", "dermatologist", "skin clinic"],
     "Skin care & glow": ["skincare", "skin care", "skin glow", "glowing skin", "moisturiser", "moisturizer", "serum", "bridal skin", "pre-wedding"],
   } as Record<string, string[]>,
-  placeMangalore: ["mangalore", "mangaluru", "dakshina kannada", "udupi", "manipal", "karavali", "coastal karnataka", "kasaragod"],
+  placeMangalore: ["mangalore", "mangaluru", "dakshina kannada", "bantwal", "puttur", "surathkal", "karavali", "coastal karnataka", "kasaragod"],
+  placeUdupi: ["udupi", "manipal", "kundapura", "kundapur", "karkala"],
   placeKarnataka: ["karnataka", "bengaluru", "bangalore", "mysuru", "mysore", "hubballi", "hubli", "belagavi", "kannada"],
+  placeSouthIndia: ["south india", "south indian", "tamil nadu", "kerala", "andhra pradesh", "telangana", "chennai", "kochi", "cochin", "hyderabad", "coimbatore", "madurai", "thiruvananthapuram", "visakhapatnam", "vijayawada"],
   maxArticlesToRead: 24,
   maxTrends: 10,
 };
@@ -283,7 +285,9 @@ export function skinTopicsIn(text: string, topics = SKIN_CONFIG.topics): string[
 export function regionConfidence(text: string, fromLocalFeed = false): RegionConfidence {
   const hay = String(text || "").toLowerCase();
   if (fromLocalFeed || SKIN_CONFIG.placeMangalore.some((p) => hay.includes(p))) return "mangalore";
+  if (SKIN_CONFIG.placeUdupi.some((p) => hay.includes(p))) return "udupi";
   if (SKIN_CONFIG.placeKarnataka.some((p) => hay.includes(p))) return "karnataka";
+  if (SKIN_CONFIG.placeSouthIndia.some((p) => hay.includes(p))) return "south_india";
   return "india";
 }
 
@@ -329,7 +333,7 @@ export interface Trend {
   why_now: string; campaign_angle: string; score: number; reliability: Reliability; reliability_reason: string;
 }
 
-const REGION_RANK: Record<RegionConfidence, number> = { mangalore: 3, karnataka: 2, india: 1 };
+const REGION_RANK: Record<RegionConfidence, number> = { mangalore: 5, udupi: 4, karnataka: 3, south_india: 2, india: 1 };
 
 export function scoreTrend(t: Pick<Trend, "mentions" | "region" | "sources">, now = Date.now(), tiers = SIGNALS_CONFIG.publisherTiers): { score: number; reliability: Reliability; reason: string } {
   let score = 0; const why: string[] = [];
@@ -339,7 +343,7 @@ export function scoreTrend(t: Pick<Trend, "mentions" | "region" | "sources">, no
   if (t.sources.some((s) => publisherTier(s.domain, tiers) === "high")) { score += 10; why.push("major publisher"); }
   const newest = Math.max(0, ...t.sources.map((s) => (s.published ? new Date(s.published).getTime() : 0)));
   if (newest) { const age = (now - newest) / 86400_000; if (age <= 7) { score += 20; why.push("published in the last week"); } else if (age <= 30) { score += 10; why.push("published in the last month"); } }
-  if (t.region === "mangalore") { score += 15; why.push("Mangalore-specific"); } else if (t.region === "karnataka") { score += 10; why.push("Karnataka-specific"); } else { score += 3; why.push("not region-specific"); }
+  if (t.region === "mangalore") { score += 15; why.push("Mangalore-specific"); } else if (t.region === "udupi") { score += 13; why.push("Udupi-specific"); } else if (t.region === "karnataka") { score += 10; why.push("Karnataka-specific"); } else if (t.region === "south_india") { score += 6; why.push("South India"); } else { score += 3; why.push("not region-specific"); }
   score = Math.min(100, score);
   if (t.mentions < 3) score = Math.min(score, 44); // a tiny sample is never better than Low
   // blogs and unknown sites alone can never reach High: some source must be on the trusted list
@@ -501,7 +505,7 @@ export function buildBuzz(labels: BuzzLabel[], now = Date.now(), max = SOCIAL_CO
 // read its home page (robots.txt respected), classify it with word lists, keep only the contacts it
 // publishes itself. Never social media, never individuals' phone numbers, never patients.
 
-export type BizType = "clinic" | "brand" | "salon" | "other";
+export type BizType = "clinic" | "brand" | "salon" | "other" | "manufacturer" | "retailer" | "distributor";
 export type SearchProvider = "tinyfish" | "serper" | "brave";
 
 export const MARKET_CONFIG = {
@@ -541,11 +545,11 @@ export function homeDomainOf(url: string): string | null {
   return host;
 }
 
-export function searchQueries(categories: string[], cities: string[], max: number, skip: Set<string> = new Set()): string[] {
+export function searchQueries(categories: string[], cities: string[], max: number, skip: Set<string> = new Set(), suffix = " Karnataka"): string[] {
   const out: string[] = [];
   // interleave so a capped run still covers every city before repeating a category
   for (const cat of categories) for (const city of cities) {
-    const q = `${cat} in ${city} Karnataka`;
+    const q = `${cat} in ${city}${suffix}`;
     if (!skip.has(q.toLowerCase())) out.push(q);
   }
   const step = Math.max(1, Math.floor(out.length / Math.max(1, max)));
@@ -617,9 +621,25 @@ export interface BizClass {
 
 const count = (re: RegExp, text: string) => (text.match(new RegExp(re.source, re.flags.includes("g") ? re.flags : re.flags + "g")) || []).length;
 
-export function classifyBusiness(text: string, title = ""): BizClass {
+export function classifyBusiness(text: string, title = "", domain: Domain = "skin"): BizClass {
   const t = `${title} ${text}`.slice(0, 20000);
   const lower = t.toLowerCase();
+  if (domain === "fmcg") {
+    const skin_hits = count(FMCG_MARKET.words, t);
+    const treatments = FMCG_MARKET.products.filter((w) => lower.includes(w));
+    const places = FMCG_MARKET.placeWords.filter((w) => new RegExp(`\\b${w}\\b`).test(lower));
+    const scores = { manufacturer: count(FMCG_MARKET.manufacturerWords, t), retailer: count(FMCG_MARKET.retailerWords, t), distributor: count(FMCG_MARKET.distributorWords, t) };
+    const top = (Object.entries(scores) as Array<[BizType, number]>).sort((a, b) => b[1] - a[1])[0];
+    const type: BizType = top[1] >= 3 ? top[0] : "other";
+    const big = MARKET_CONFIG.bigSigns.test(t);
+    const branch_hint = /\b(\d+\s+(branches|stores|outlets|plants|factories)|pan[- ]india)\b/i.test(t);
+    const size_band = big ? "large" : branch_hint ? "mid" : "small";
+    let why_not: string | undefined;
+    if (skin_hits < 3) why_not = "not an FMCG business";
+    else if (!places.length) why_not = "no South India place named";
+    else if (big) why_not = "large company";
+    return { type, treatments, places, skin_hits, doctors: 0, branch_hint, big, size_band, keep: !why_not, why_not };
+  }
   const skin_hits = count(MARKET_CONFIG.skinWords, t);
   const treatments = MARKET_CONFIG.treatments.filter((w) => lower.includes(w));
   const places = MARKET_CONFIG.placeWords.filter((w) => new RegExp(`\\b${w}\\b`).test(lower));
@@ -667,3 +687,51 @@ export function rankBusinesses<T extends { classification: BizClass }>(rows: T[]
   const w = (c: BizClass) => c.treatments.length * 3 + c.places.length + Math.min(c.skin_hits, 20) + (c.size_band === "large" ? -50 : 0);
   return [...rows].sort((a, b) => w(b.classification) - w(a.classification));
 }
+
+/** Display order for the combined "Find Signals" view. */
+export const REGION_TIERS: RegionConfidence[] = ["mangalore", "udupi", "karnataka", "south_india", "india"];
+export const REGION_TIER_LABEL: Record<RegionConfidence, string> = { mangalore: "Mangalore", udupi: "Udupi", karnataka: "Karnataka", south_india: "South India", india: "India" };
+
+/* ------------------------------ FMCG mode (KVP Marketing) ------------------------------ */
+// Same engine as the skin sections, pointed at FMCG, hiring and revenue. Aggregate topics only.
+
+export type Domain = "skin" | "fmcg";
+
+export const FMCG_CONFIG = {
+  feeds: [
+    ...SIGNALS_CONFIG.feeds.map((f) => ({ ...f, local: false })),
+    { source: "Business Standard Companies", url: "https://www.business-standard.com/rss/companies-101.rss", local: false },
+    { source: "Mint Industry", url: "https://www.livemint.com/rss/industry", local: false },
+    { source: "The Hindu Mangaluru", url: "https://www.thehindu.com/news/cities/Mangalore/feeder/default.rss", local: true },
+    { source: "The Hindu Bengaluru", url: "https://www.thehindu.com/news/cities/bangalore/feeder/default.rss", local: false },
+  ],
+  blogFeeds: [
+    { source: "Medium: FMCG", url: "https://medium.com/feed/tag/fmcg", local: false },
+    { source: "Medium: consumer goods", url: "https://medium.com/feed/tag/consumer-goods", local: false },
+    { source: "WordPress: FMCG", url: "https://wordpress.com/tag/fmcg/feed/", local: false },
+  ],
+  topics: {
+    "Price hikes & input costs": ["price hike", "price increase", "raw material", "input cost", "inflation", "commodity prices", "palm oil", "packaging cost"],
+    "Distribution & rural demand": ["distribution", "rural demand", "urban demand", "general trade", "modern trade", "quick commerce", "q-commerce", "e-commerce", "distributor", "footfall"],
+    "Revenue & margins": ["revenue", "net profit", "margin", "ebitda", "quarterly results", "sales growth", "volume growth", "slowdown", "slow sales"],
+    "Hiring & layoffs": ["hiring", "recruitment", "layoff", "layoffs", "job cuts", "appoints", "new ceo", "new md", "talent", "workforce", "attrition"],
+    "Launches & new products": ["launch", "launches", "launched", "new product", "new variant", "relaunch", "introduces", "unveils"],
+    "Retail expansion": ["new store", "new stores", "store expansion", "retail expansion", "opens outlet", "supermarket", "hypermarket", "franchise", "outlets"],
+    "GST, regulation & trade": ["gst", "fssai", "import duty", "export", "regulation", "ban on", "compliance", "labelling"],
+    "Supply chain & logistics": ["supply chain", "logistics", "warehouse", "cold chain", "shortage", "disruption", "freight", "procurement"],
+  } as Record<string, string[]>,
+  maxArticlesToRead: 24,
+  maxTrends: 10,
+};
+
+export const FMCG_MARKET = {
+  categories: ["FMCG manufacturer", "packaged food manufacturer", "spices manufacturer", "snacks manufacturer", "beverage company", "personal care products manufacturer", "ayurvedic products manufacturer", "supermarket chain", "FMCG distributor", "edible oil manufacturer"],
+  cities: ["Mangaluru", "Udupi", "Bengaluru", "Mysuru", "Hubballi", "Chennai", "Coimbatore", "Kochi", "Hyderabad", "Vijayawada"],
+  suffix: " South India",
+  words: /\b(fmcg|consumer goods|packaged|snacks?|spices?|masala|beverages?|biscuits?|edible oil|ghee|personal care|soap|detergent|ayurved\w*|herbal|groceries|supermarket|distributor|wholesale|manufactur\w*)\b/gi,
+  products: ["spices", "snacks", "beverages", "packaged food", "edible oil", "ghee", "biscuits", "soap", "personal care", "ayurvedic", "detergent", "dairy", "rice", "pickles", "coffee", "tea", "masala", "chocolates", "supermarket"],
+  manufacturerWords: /\b(manufactur\w*|factory|plant|production|our brands?|processing)\b/gi,
+  retailerWords: /\b(supermarket|hypermarket|stores?|outlets?|retail\w*|shop)\b/gi,
+  distributorWords: /\b(distribut\w*|wholesale\w*|dealers?|stockists?|trading)\b/gi,
+  placeWords: ["south india", "karnataka", "tamil nadu", "kerala", "andhra", "telangana", "mangalore", "mangaluru", "udupi", "bengaluru", "bangalore", "mysuru", "mysore", "hubballi", "hubli", "belagavi", "chennai", "coimbatore", "madurai", "kochi", "cochin", "thiruvananthapuram", "hyderabad", "vijayawada", "visakhapatnam"],
+};
