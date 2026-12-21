@@ -28771,6 +28771,7 @@ export type Database = {
           created_at: string
           doctors: number
           domain: string
+          domain_kind: string
           emails: string[]
           first_seen: string
           found_by_query: string | null
@@ -28794,6 +28795,7 @@ export type Database = {
           created_at?: string
           doctors?: number
           domain: string
+          domain_kind?: string
           emails?: string[]
           first_seen?: string
           found_by_query?: string | null
@@ -28816,6 +28818,7 @@ export type Database = {
           created_at?: string
           doctors?: number
           domain?: string
+          domain_kind?: string
           emails?: string[]
           first_seen?: string
           found_by_query?: string | null
