@@ -15,11 +15,11 @@ const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Expose-Headers": "x-signals-build",
-  "x-signals-build": "signals-2026-12-22",
+  "x-signals-build": "signals-2026-12-23",
 };
 const GATEWAY_URL = "https://ai.gateway.lovable.dev/v1/chat/completions";
 const MODEL = "google/gemini-3-flash-preview";
-const MAX_RUNS_PER_HOUR = 15;
+const MAX_RUNS_PER_HOUR = 30;
 const FETCH_TIMEOUT_MS = 9000;
 const UA = "Mozilla/5.0 (compatible; SignalsBot/1.0)";
 

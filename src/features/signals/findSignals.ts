@@ -10,7 +10,12 @@ export type SectionStatus = "idle" | "running" | "done" | "failed";
 export const FIND_CONFIG = {
   gradient: "var(--gradient-primary)",
   labels: { news: "News signals", skin: "FMCG trends", buzz: "Social buzz", market: "FMCG market map" } as Record<Section, string>,
-  newsPrompt: "South Indian FMCG or retail companies whose MD or CEO has spoken about slow sales or margin pressure; packaged food and personal-care brands announcing price hikes, hiring or new distribution plans; retail chains expanding in Karnataka, Tamil Nadu or Kerala",
+  // The same three searches as the suggestion cards in News signals. One long combined sentence found nothing, so each runs on its own.
+  newsPrompts: [
+    "South Indian FMCG or retail companies whose MD or CEO has spoken about slow sales or margin pressure",
+    "Packaged food brands in India announcing price hikes or new distribution plans",
+    "Retail chains expanding in Tamil Nadu, Karnataka or Kerala",
+  ],
   trendsPrompt: "Which FMCG topics (prices, hiring, revenue, distribution) are most discussed in Mangalore, Karnataka and South India right now?",
   buzzScope: "both" as "skin" | "weddings" | "both",
   buzzPrompt: "FMCG, hiring and revenue news that companies are posting about on social media, as reported in the news",
@@ -25,7 +30,7 @@ export interface FindItem {
 }
 export interface FindState {
   status: Record<Section, SectionStatus>; errors: Partial<Record<Section, string>>;
-  runs: { news?: string; skin?: string; buzz?: string }; at: string | null; open: boolean;
+  runs: { news?: string[]; skin?: string; buzz?: string }; at: string | null; open: boolean;
 }
 
 const STORE = "findSignalsLastRun";
@@ -35,7 +40,9 @@ export function loadFindState(): FindState {
     const raw = localStorage.getItem(STORE);
     if (!raw) return idle();
     const s = JSON.parse(raw) as Pick<FindState, "runs" | "at">;
-    return { ...idle(), runs: s.runs ?? {}, at: s.at ?? null, open: !!(s.runs && Object.keys(s.runs).length), status: { news: s.runs?.news ? "done" : "idle", skin: s.runs?.skin ? "done" : "idle", buzz: s.runs?.buzz ? "done" : "idle", market: s.at ? "done" : "idle" } };
+    const old = s.runs as unknown as { news?: string | string[] } | undefined;
+    const runs = { ...(s.runs ?? {}), news: typeof old?.news === "string" ? [old.news] : old?.news } as FindState["runs"];
+    return { ...idle(), runs, at: s.at ?? null, open: !!(s.runs && Object.keys(s.runs).length), status: { news: s.runs?.news?.length ? "done" : "idle", skin: s.runs?.skin ? "done" : "idle", buzz: s.runs?.buzz ? "done" : "idle", market: s.at ? "done" : "idle" } };
   } catch { return idle(); }
 }
 export const saveFindState = (s: FindState) => { try { localStorage.setItem(STORE, JSON.stringify({ runs: s.runs, at: s.at })); } catch { /* best-effort */ } };
@@ -43,14 +50,23 @@ export const saveFindState = (s: FindState) => { try { localStorage.setItem(STOR
 /** Runs the four sections at once; reports each as it finishes. */
 export async function runAll(onUpdate: (patch: (s: FindState) => FindState) => void) {
   const mark = (section: Section, status: SectionStatus, error?: string, run?: string) =>
-    onUpdate((s) => ({ ...s, status: { ...s.status, [section]: status }, errors: { ...s.errors, [section]: error }, runs: run && section !== "market" ? { ...s.runs, [section]: run } : s.runs }));
+    onUpdate((s) => ({ ...s, status: { ...s.status, [section]: status }, errors: { ...s.errors, [section]: error }, runs: run && (section === "skin" || section === "buzz") ? { ...s.runs, [section]: run } : s.runs }));
+  const markNews = (ids: string[], status: SectionStatus, error?: string) =>
+    onUpdate((s) => ({ ...s, status: { ...s.status, news: status }, errors: { ...s.errors, news: error }, runs: { ...s.runs, news: ids } }));
   const go = async (section: Section, fn: () => Promise<{ run_id: string }>) => {
     mark(section, "running");
     try { const r = await fn(); mark(section, "done", undefined, r.run_id); } catch (e) { mark(section, "failed", e instanceof Error ? e.message : "Failed"); }
   };
   onUpdate((s) => ({ ...s, open: true, runs: {}, at: new Date().toISOString() }));
   await Promise.all([
-    go("news", () => runSignals({ prompt: FIND_CONFIG.newsPrompt, days: FIND_CONFIG.days })),
+    (async () => {
+      markNews([], "running");
+      const ids: string[] = []; let lastError: string | undefined;
+      for (const prompt of FIND_CONFIG.newsPrompts) {
+        try { ids.push((await runSignals({ prompt })).run_id); markNews([...ids], "running"); } catch (e) { lastError = e instanceof Error ? e.message : "Failed"; }
+      }
+      markNews(ids, ids.length ? "done" : "failed", ids.length ? undefined : lastError);
+    })(),
     go("skin", () => runSkinTrends({ prompt: FIND_CONFIG.trendsPrompt, days: FIND_CONFIG.days })),
     go("buzz", () => runSocialBuzz({ prompt: FIND_CONFIG.buzzPrompt, scope: FIND_CONFIG.buzzScope, days: FIND_CONFIG.days })),
     go("market", () => runMarketMap({ cities: FIND_CONFIG.marketCities, max_searches: FIND_CONFIG.marketSearches })),
@@ -60,9 +76,14 @@ export async function runAll(onUpdate: (patch: (s: FindState) => FindState) => v
 /** Reads the finished runs back and puts every item in a region tier. */
 export async function loadItems(runs: FindState["runs"]): Promise<FindItem[]> {
   const items: FindItem[] = [];
-  const [news, trends, buzz, market] = await Promise.all([
-    runs.news ? getRunSignals(runs.news) : [], runs.skin ? getRunTrends(runs.skin) : [], runs.buzz ? getRunBuzz(runs.buzz) : [], listMarket(),
+  const ok = <T,>(r: PromiseSettledResult<T[]>): T[] => (r.status === "fulfilled" ? r.value : []);
+  const [newsSets, trendsR, buzzR, marketR] = await Promise.all([
+    Promise.allSettled((runs.news ?? []).map((id) => getRunSignals(id))),
+    Promise.allSettled([runs.skin ? getRunTrends(runs.skin) : Promise.resolve([])]), Promise.allSettled([runs.buzz ? getRunBuzz(runs.buzz) : Promise.resolve([])]), Promise.allSettled([listMarket()]),
   ]);
+  const seen = new Set<string>();
+  const news = newsSets.flatMap((r) => ok(r)).filter((n) => { const k = n.headline.toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+  const trends = ok(trendsR[0]), buzz = ok(buzzR[0]), market = ok(marketR[0]);
   for (const n of news) items.push({ key: `n${n.id}`, section: "news", tier: regionConfidence(`${n.region ?? ""} ${n.company ?? ""} ${n.headline} ${n.pain_point}`), title: n.headline, detail: n.pain_point, score: n.score, reliability: n.reliability, link: n.sources[0]?.link ?? null, domain: n.sources[0]?.domain ?? null });
   for (const t of trends) items.push({ key: `t${t.id}`, section: "skin", tier: t.region, title: t.topic, detail: t.why_now ?? `${t.mentions} mentions, ${t.direction}`, score: t.score, reliability: t.reliability, link: t.sources[0]?.link ?? null, domain: t.sources[0]?.domain ?? null });
   for (const b of buzz) items.push({ key: `b${b.id}`, section: "buzz", tier: b.region, title: b.topic, detail: b.why_now ?? "", score: b.score, reliability: b.reliability, link: b.sources[0]?.link ?? null, domain: b.sources[0]?.domain ?? null });
