@@ -1,6 +1,6 @@
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors';
-import { z } from 'npm:zod@3';
+import { z } from 'npm:zod@^4.4.3';
 import { adsetGoal, budgetChangeProblem, budgetFields, buildTargeting, campaignPayload, creativeLink, ctasFor, TRAFFIC_CTAS } from './rules.ts';
 import { AGENT_BUDGET_COOLDOWN_HOURS, AGENT_MAX_BUDGET_STEP, AGENT_MAX_DAILY_BUDGET, AGENT_MAX_TOTAL_BUDGET } from '../_shared/meta-agent-limits.ts';
 import { AUDIENCE_MAX_ROWS, AUDIENCE_SCHEMA, prepareAudience } from './audience.ts';
@@ -42,7 +42,7 @@ const schema = z.discriminatedUnion('action',[
  z.object({action:z.literal('refresh'),id:z.string().uuid()}),
  z.object({action:z.literal('details'),id:z.string().uuid()}),
  z.object({action:z.literal('check')}), z.object({action:z.literal('lead_forms')}),
- z.object({action:z.literal('create_lead_form'),form:z.record(z.unknown())}),
+ z.object({action:z.literal('create_lead_form'),form:z.record(z.string(), z.unknown())}),
  z.object({action:z.literal('sync_leads'),id:z.string().uuid()}),
  z.object({action:z.literal('audiences')}),
  z.object({action:z.literal('search_region'),query:z.string().trim().min(2).max(80),country:z.string().length(2).default('IN')}),

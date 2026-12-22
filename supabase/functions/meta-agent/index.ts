@@ -3,7 +3,7 @@
 // function, after the person presses a button, with the plan re-checked here.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { corsHeaders } from 'npm:@supabase/supabase-js@2/cors';
-import { z } from 'npm:zod@3';
+import { z } from 'npm:zod@^4.4.3';
 import { toDraft, validatePlan, type AgentPlan, type PlanContext } from './plan.ts';
 import { recommend, toDayStats, type Recommendation } from './rules.ts';
 import { AGENT_MAX_DAILY_BUDGET, AGENT_MAX_TOTAL_BUDGET } from '../_shared/meta-agent-limits.ts';
