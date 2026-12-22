@@ -1,3 +1,4 @@
+import type { ApifySignal } from "../../../supabase/functions/_shared/signals-core";
 import { supabase } from "@/integrations/supabase/client";
 import type { RunInput, RunResult, SignalRow, SignalRunRow, SignalState, TrendRow, TrendRunInput, BuzzRow, BuzzRunInput, MarketRow, MarketRunInput, LeadRow, LeadStatus } from "./types";
 
@@ -120,4 +121,10 @@ export async function getSourceOptions(): Promise<{ apify: { configured: boolean
   } catch {
     return off;
   }
+}
+
+export interface ApifyRunResult { status: "running" | "done" | "failed"; items: ApifySignal[]; notes?: string[]; error?: string }
+export const startApify = async () => (await invokeSignals("apify_start", {})) as unknown as { run_id: string | null; note?: string };
+export async function checkApify(runId: string): Promise<ApifyRunResult> {
+  return (await invokeSignals("apify_check", { run_id: runId })) as unknown as ApifyRunResult;
 }

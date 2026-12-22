@@ -890,12 +890,195 @@ export function intentRules(section: string, title: string, detail = ""): string
   return "Sharing industry update";
 }
 
-/* ------------------------------ optional sources ------------------------------ */
+/* ------------------------------ Apify: slow-growth news, business websites and their posts ------------------------------ */
+// Aimed at FMCG revenue pressure. News is the evidence; a business's own post is only a hint.
 
-/** Apify is listed as an option only. It stays off until its terms and the platforms' rules are reviewed. */
-export const APIFY_ENABLED = false;
+export const APIFY_ENABLED = true;
 
 export function apifyOption(token?: string | null): { configured: boolean; enabled: boolean } {
   const configured = !!token?.trim();
   return { configured, enabled: APIFY_ENABLED && configured };
+}
+
+export const APIFY_ACTORS = { news: "apify~google-search-scraper", sites: "vdrmota~contact-info-scraper", facebook: "apify~facebook-posts-scraper", instagram: "apify~instagram-post-scraper" };
+export const APIFY_LIMITS = { businesses: 8, pagesPerSite: 5, pages: 5, postsPerPage: 3, days: 30, top: 5, perBusiness: 2, news: 3, newsDays: 90 };
+
+/** Spending cap sent with each run. The news and website scrapers refuse a cap below $0.50; the page limits keep real cost lower. */
+export const APIFY_MAX_USD: Record<keyof typeof APIFY_ACTORS, number> = { news: 0.5, sites: 0.5, facebook: 0.1, instagram: 0.1 };
+
+export interface ApifyBusiness { domain: string; name: string; city: string | null; places: string[] }
+export interface ApifySite extends ApifyBusiness { emails: string[]; phones: string[]; facebook: string | null; instagram: string | null }
+export interface ApifyNews { title: string; snippet: string; url: string; domain: string; date: string | null }
+export interface ApifyPost { platform: "facebook" | "instagram"; url: string; text: string; date: string | null; likes: number; comments: number; business: string; domain: string; city: string | null }
+export interface ApifySignal { key: string; platform: "news" | "facebook" | "instagram" | "web"; business: string; detail: string; score: number; tier: RegionConfidence; link: string; domain: string; date: string | null }
+
+const businessTier = (b: { city: string | null; places?: string[] }) => regionConfidence(`${b.city ?? ""} ${(b.places ?? []).join(" ")}`);
+
+/** Nearest region first. */
+export function pickApifyBusinesses<T extends ApifyBusiness>(rows: T[], max = APIFY_LIMITS.businesses): T[] {
+  const rank = (b: T) => REGION_TIERS.indexOf(businessTier(b));
+  return rows.filter((r) => r.domain && r.name).sort((a, b) => rank(a) - rank(b)).slice(0, max);
+}
+
+export const apifySiteInput = (domains: string[]) => ({
+  startUrls: domains.map((d) => ({ url: `https://${d}/` })),
+  maxDepth: 1, maxRequestsPerStartUrl: APIFY_LIMITS.pagesPerSite, maxRequests: domains.length * APIFY_LIMITS.pagesPerSite,
+  sameDomain: true, mergeContacts: true, considerChildFrames: false, maximumLeadsEnrichmentRecords: 0, proxyConfig: { useApifyProxy: true },
+});
+export const apifyFacebookInput = (urls: string[]) => ({ startUrls: urls.map((url) => ({ url })), resultsLimit: APIFY_LIMITS.postsPerPage, onlyPostsNewerThan: `${APIFY_LIMITS.days} days`, captionText: false });
+export const apifyInstagramInput = (usernames: string[]) => ({ username: usernames, resultsLimit: APIFY_LIMITS.postsPerPage, onlyPostsNewerThan: `${APIFY_LIMITS.days} days`, skipPinnedPosts: true, dataDetailLevel: "basicData" });
+
+/** A business page link, not a share button, post, group or person listing. */
+export function facebookPageUrl(link: string): string | null {
+  try {
+    const u = new URL(link);
+    if (!/(^|\.)facebook\.com$/i.test(u.hostname)) return null;
+    const seg = u.pathname.split("/").filter(Boolean);
+    if (seg[0] === "pages" && seg.length >= 2) return `https://www.facebook.com/${seg.join("/")}`;
+    if (seg.length !== 1 || /^(sharer|sharer\.php|share|share\.php|plugins|tr|dialog|groups|people|profile\.php|watch|reel|events|hashtag|login|policy\.php|privacy)$/i.test(seg[0])) return null;
+    return `https://www.facebook.com/${seg[0]}`;
+  } catch { return null; }
+}
+export function instagramUsername(link: string): string | null {
+  try {
+    const u = new URL(link);
+    if (!/(^|\.)instagram\.com$/i.test(u.hostname)) return null;
+    const first = u.pathname.split("/").filter(Boolean)[0];
+    return !first || /^(p|reel|reels|explore|stories|accounts|share|tv)$/i.test(first) || !/^[\w.]+$/.test(first) ? null : first.toLowerCase();
+  } catch { return null; }
+}
+
+// deno-lint-ignore no-explicit-any
+export function mapApifySites(items: any[], businesses: ApifyBusiness[]): ApifySite[] {
+  const list = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
+  return businesses.map((b) => {
+    const hit = items.filter((i) => domainOf(String(i?.originalStartUrl ?? i?.domain ?? "")) === b.domain || String(i?.domain ?? "") === b.domain);
+    const all = (k: string) => hit.flatMap((i) => list(i?.[k]));
+    return {
+      ...b,
+      emails: [...new Set(all("emails").map((e) => e.toLowerCase()).filter(isBusinessEmail))].slice(0, 2),
+      phones: [...new Set(all("phones"))].slice(0, 2),
+      facebook: all("facebooks").map(facebookPageUrl).find(Boolean) ?? null,
+      instagram: all("instagrams").map(instagramUsername).find(Boolean) ?? null,
+    };
+  });
+}
+
+const PATIENT_STORY = /\b(my (skin|acne|hair|face)|our patient|patient (story|review|testimonial|diary)|testimonial|before\s*(and|&|\/|-)\s*after|diagnosed)\b/i;
+
+/** Keeps only the post text, link, date and counts. Authors, commenters, tags and images are never read. */
+// deno-lint-ignore no-explicit-any
+export function mapApifyPosts(platform: "facebook" | "instagram", items: any[], sites: ApifySite[], now = new Date()): ApifyPost[] {
+  const out: ApifyPost[] = [];
+  for (const i of items) {
+    const from = [i?.inputUrl, i?.facebookUrl].map((v) => String(v ?? "").toLowerCase());
+    const site = platform === "facebook"
+      ? sites.find((s) => s.facebook && from.some((f) => f.replace(/\/+$/, "") === s.facebook!.toLowerCase()))
+      : sites.find((s) => s.instagram && (String(i?.ownerUsername ?? "").toLowerCase() === s.instagram || from[0].replace(/\/+$/, "").split("/").pop() === s.instagram));
+    const raw = String((platform === "facebook" ? i?.text : i?.caption) ?? "");
+    const url = String(i?.url ?? "");
+    if (!site || !raw.trim() || !/^https:\/\//.test(url) || PATIENT_STORY.test(raw)) continue;
+    const stamp = new Date(platform === "facebook" ? (i?.time ?? (i?.timestamp ? Number(i.timestamp) * 1000 : NaN)) : i?.timestamp);
+    const date = Number.isNaN(stamp.getTime()) ? null : stamp.toISOString();
+    if (date && now.getTime() - stamp.getTime() > APIFY_LIMITS.days * 86_400_000) continue;
+    const text = stripIdentity(raw.replace(/\s+/g, " ")).slice(0, 220).trim();
+    if (!text) continue;
+    const count = (v: unknown) => Math.max(0, Number(v) || 0);
+    out.push({ platform, url, text, date, likes: count(platform === "facebook" ? i?.likes : i?.likesCount), comments: count(platform === "facebook" ? i?.comments : i?.commentsCount), business: site.name, domain: site.domain, city: site.city });
+  }
+  return out;
+}
+
+/* news reporting slow sales, weak volumes, falling revenue or profit, or margin pressure */
+export const APIFY_NEWS_QUERIES = [
+  "FMCG company slow sales growth South India",
+  "FMCG weak volume growth quarterly results India",
+  "FMCG revenue decline quarter India",
+  "FMCG margin pressure rural demand slowdown",
+  "packaged food company sales fall Karnataka OR Tamil Nadu OR Kerala",
+  "consumer goods company profit drops India",
+];
+export const apifyNewsInput = () => ({ queries: APIFY_NEWS_QUERIES.join("\n"), maxPagesPerQuery: 1, countryCode: "in", languageCode: "en", quickDateRange: "m3", maximumLeadsEnrichmentRecords: 0 });
+
+const FMCG_NEWS = /\b(fmcg|consumer (goods|products|staples)|packaged (food|goods)|foods?|snacks?|biscuits?|beverages?|dairy|edible oil|spices?|masala|personal care|soaps?|detergents?|ayurved\w*|supermarket|unilever|dabur|marico|britannia|nestl[eé]|tata consumer|emami|godrej consumer|colgate|itc)\b/i;
+const SLOW_GROWTH = /\b((slow|slower|slowing|slowed|weak|weaker|muted|sluggish|tepid|soft|flat|subdued|lacklustre|lackluster|stagnant|single[- ]digit)\s+(\S+\s+){0,2}(sales|growth|demand|volumes?|revenue|quarter|consumption|results)|(sales|revenue|volumes?|profits?|margins?|demand|growth)\s+(\S+\s+){0,2}(slows?|slowed|slowing|slowdown|falls?|fell|drops?|dropped|declines?|declined|dips?|dipped|slips?|slipped|shrinks?|shrank|stalls?|stalled)|(decline|fall|drop|dip)\s+in\s+(\S+\s+){0,2}(sales|revenue|volumes?|profits?|margins?)|margin\s+(pressure|squeeze|contraction)|pressure\s+on\s+margins|(los(es|ing|t))\s+market\s+share|slowdown)\b/i;
+const GROWTH_HEADLINE = /\b((sales|revenue|profits?|volumes?|net profit|growth)\b.{0,30}\b(up|rises?|rose|jumps?|jumped|surges?|surged|soars?|grows?|grew|climbs?|beats?)|record (sales|revenue|profit)|double[- ]digit growth)\b/i;
+
+/** Keeps headlines that report slow or falling business at an FMCG company. */
+// deno-lint-ignore no-explicit-any
+export function mapApifyNews(pages: any[], now = new Date()): ApifyNews[] {
+  const out: ApifyNews[] = [];
+  const seen = new Set<string>();
+  for (const page of pages) for (const r of page?.organicResults ?? []) {
+    const url = String(r?.url ?? "");
+    const title = String(r?.title ?? "").replace(/\s+/g, " ").trim();
+    const snippet = String(r?.description ?? "").replace(/\s+/g, " ").trim();
+    const domain = domainOf(url);
+    if (!/^https:\/\//.test(url) || !title || /(^|\.)(facebook|instagram|linkedin|youtube|x|twitter|reddit)\.com$/.test(domain)) continue;
+    if (!FMCG_NEWS.test(`${title} ${snippet}`)) continue;
+    if (!SLOW_GROWTH.test(title) && (!SLOW_GROWTH.test(snippet) || GROWTH_HEADLINE.test(title))) continue;
+    const stamp = new Date(r?.date ?? NaN);
+    const date = Number.isNaN(stamp.getTime()) ? null : stamp.toISOString();
+    if (date && now.getTime() - stamp.getTime() > APIFY_LIMITS.newsDays * 86_400_000) continue;
+    const key = title.toLowerCase().slice(0, 80);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ title: title.slice(0, 160), snippet: stripIdentity(snippet).slice(0, 220).trim(), url, domain, date });
+  }
+  return out;
+}
+
+/** Signs in a business's own post that sales may be slow. A guess, never proof. */
+const SALES_HINTS: Array<[string, RegExp]> = [
+  ["discount push", /(\b\d{1,2}\s*% off\b|\bflat \d+\s*%|\bdiscounts?\b|\bmega sale\b|\bsale ends\b|\bbuy\s*(1|one|2|two)\s*get\b|\bcombo offer\b)/i],
+  ["clearance sale", /\b(clearance|liquidation)\b/i],
+  ["price cut", /\b(price (cut|drop)|prices? (reduced|slashed)|reduced price|new low price)\b/i],
+  ["seeking distributors", /\b((distributors?|dealers?|dealership|stockists?|franchise)\s+(wanted|required|enquir\w*|inquir\w*|opportunit\w*)|(looking|searching) for (distributors?|dealers?|stockists?)|appointing (distributors?|dealers?)|become (a|our) (distributor|dealer|stockist))\b/i],
+];
+export const salesHint = (text: string): string | null => SALES_HINTS.find(([, re]) => re.test(text))?.[0] ?? null;
+
+/** The best few: up to three slow-growth news items, then posts that hint at slow sales. Website contacts fill any gap. */
+export function rankApify(posts: ApifyPost[], sites: ApifySite[], news: ApifyNews[] = [], now = new Date()): ApifySignal[] {
+  const regionPoints: Record<string, number> = { mangalore: 12, udupi: 10, karnataka: 8, south_india: 6 };
+  const ageDays = (date: string | null) => (date ? (now.getTime() - new Date(date).getTime()) / 86_400_000 : 99);
+  const fromNews: ApifySignal[] = news.map((n) => {
+    const text = `${n.title} ${n.snippet}`;
+    const tier = regionConfidence(text);
+    const age = ageDays(n.date);
+    const score = 55 + (SLOW_GROWTH.test(n.title) ? 15 : 0) + (FMCG_NEWS.test(n.title) ? 5 : 0) + (age <= 14 ? 10 : age <= 45 ? 5 : 0) + (regionPoints[tier] ?? 0);
+    return { key: "", platform: "news" as const, business: n.title, detail: n.snippet, score: Math.min(100, score), tier, link: n.url, domain: n.domain, date: n.date };
+  }).sort((a, b) => b.score - a.score);
+  const fromPosts: ApifySignal[] = posts.flatMap((p) => {
+    const hint = salesHint(p.text);
+    if (!hint) return [];
+    const age = ageDays(p.date);
+    const tier = businessTier(p);
+    const score = 35 + (age <= 7 ? 15 : age <= 14 ? 8 : 0) + Math.min(10, Math.round(Math.log2(1 + p.likes + p.comments * 2))) + (regionPoints[tier] ?? 0);
+    return [{ key: "", platform: p.platform, business: p.business, detail: `Possible slow sales: ${hint}. ${p.text}`, score: Math.min(100, score), tier, link: p.url, domain: p.domain, date: p.date }];
+  }).sort((a, b) => b.score - a.score);
+
+  const used = new Map<string, number>();
+  const top: ApifySignal[] = [];
+  const seen = new Set<string>();
+  const take = (list: ApifySignal[], max: number) => {
+    let n = 0;
+    for (const s of list) {
+      if (top.length >= APIFY_LIMITS.top || n >= max) break;
+      if (seen.has(s.link) || (used.get(s.domain) ?? 0) >= APIFY_LIMITS.perBusiness) continue;
+      seen.add(s.link); used.set(s.domain, (used.get(s.domain) ?? 0) + 1); top.push(s); n++;
+    }
+  };
+  take(fromNews, APIFY_LIMITS.news);
+  take(fromPosts, APIFY_LIMITS.top);
+  take(fromNews, APIFY_LIMITS.top);
+  top.sort((a, b) => b.score - a.score);
+  for (const w of sites) {
+    if (top.length >= APIFY_LIMITS.top) break;
+    const contact = [w.emails[0], w.phones[0]].filter(Boolean).join(" · ");
+    if (!contact || used.has(w.domain)) continue;
+    used.set(w.domain, 1);
+    const tier = businessTier(w);
+    top.push({ key: "", platform: "web", business: w.name, detail: `Published contact: ${contact}`, score: 30 + (regionPoints[tier] ?? 0), tier, link: `https://${w.domain}/`, domain: w.domain, date: null });
+  }
+  return top.map((s, i) => ({ ...s, key: `a${i}-${s.domain}` }));
 }

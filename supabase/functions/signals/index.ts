@@ -5,7 +5,7 @@
 // Portable: the only app-specific parts are the auth/admin check and the two tables.
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.39.3";
-import { apifyOption, cleanIntent, intentRules, LEAD_STATUSES, detectPlatform, isBusinessEmail, leadRejection, retentionDate, POSTS_CONFIG, buildPostQueries, buildPostSearchRequest, parsePostHits,
+import { APIFY_ACTORS, APIFY_ENABLED, APIFY_LIMITS, APIFY_MAX_USD, apifyFacebookInput, apifyInstagramInput, apifyNewsInput, apifyOption, apifySiteInput, mapApifyNews, mapApifyPosts, mapApifySites, pickApifyBusinesses, rankApify, cleanIntent, intentRules, LEAD_STATUSES, detectPlatform, isBusinessEmail, leadRejection, retentionDate, POSTS_CONFIG, buildPostQueries, buildPostSearchRequest, parsePostHits,
   MARKET_CONFIG, CONTACT_PATHS, FMCG_CONFIG, FMCG_MARKET, SIGNALS_CONFIG, SKIN_CONFIG, SOCIAL_CONFIG, buildBuzz, buildSearchRequest, buildTrends, candidatesFrom, classifyBusiness, extractPublishedContacts, pagePlainText, parseSearchResults, rankBusinesses, robotsAllows, searchQueries, buzzTopics, platformInQuoteContext, dedupeItems, domainOf, guardrailReason, htmlToText, isSafePublicUrl, mergeAndRank, parseFeed,
   pickCandidates, quoteInText, regionConfidence, skinGuardrailReason, skinTopicsIn, withinDays,
   type BuzzLabel, type Domain, type Candidate, type SearchProvider, type BuzzScope, type FeedItem, type Platform, type RawSignal, type Tone, type TrendLabel,
@@ -15,7 +15,7 @@ const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Expose-Headers": "x-signals-build",
-  "x-signals-build": "signals-2026-12-27",
+  "x-signals-build": "signals-2026-12-30",
 };
 const GATEWAY_URL = "https://ai.gateway.lovable.dev/v1/chat/completions";
 const MODEL = "google/gemini-3-flash-preview";
@@ -830,6 +830,112 @@ async function labelIntentAction(body: Row) {
   return json({ intents, stats: { labelled: items.length, from_rules: fromRules } });
 }
 
+/* ------------------------------ Apify: slow-growth news, business websites and their own public posts ------------------------------ */
+
+const APIFY_API = "https://api.apify.com/v2";
+const APIFY_TERMINAL = ["SUCCEEDED", "FAILED", "ABORTED", "TIMED-OUT"];
+
+async function apify(path: string, init: RequestInit = {}) {
+  const token = Deno.env.get("APIFY_TOKEN")?.trim();
+  if (!token) throw new HttpError(400, "APIFY_TOKEN is not set.");
+  const resp = await fetch(`${APIFY_API}${path}`, { ...init, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, signal: AbortSignal.timeout(20_000) });
+  if (resp.status === 401) throw new HttpError(400, "Apify refused the key. Check APIFY_TOKEN.");
+  if (resp.status === 402) throw new HttpError(402, "Apify usage credit has run out.");
+  if (!resp.ok) {
+    const text = (await resp.text()).slice(0, 500);
+    console.error("apify", resp.status, text);
+    let why = "";
+    try { why = String(JSON.parse(text)?.error?.message ?? "").slice(0, 200); } catch { /* not JSON */ }
+    throw new HttpError(502, `Apify returned an error (${resp.status})${why ? `: ${why}` : "."}`);
+  }
+  return await resp.json();
+}
+// every run carries a spending cap and a time limit
+const apifyRun = async (source: keyof typeof APIFY_ACTORS, input: unknown): Promise<string> =>
+  (await apify(`/acts/${APIFY_ACTORS[source]}/runs?maxTotalChargeUsd=${APIFY_MAX_USD[source]}&timeout=240`, { method: "POST", body: JSON.stringify(input) })).data.id;
+const apifyState = async (id: string): Promise<Row> => (await apify(`/actor-runs/${id}`)).data;
+const apifyItems = async (run: Row): Promise<Row[]> => await apify(`/datasets/${run.defaultDatasetId}/items?clean=true&limit=100`);
+
+async function apifyStartAction(db: any, userId: string) {
+  if (!APIFY_ENABLED || !apifyOption(Deno.env.get("APIFY_TOKEN")).enabled) return json({ run_id: null, note: "No Apify API key added." });
+  const { data: rows } = await db.from("signal_market_businesses").select("domain,name,city,places,state,domain_kind").eq("domain_kind", "fmcg").limit(300);
+  const businesses = pickApifyBusinesses(((rows ?? []) as Row[]).filter((r) => r.state !== "removed" && r.state !== "dismissed").map((r) => ({ domain: String(r.domain), name: String(r.name), city: r.city ?? null, places: r.places ?? [] })));
+  const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
+  const { data: recent } = await db.from("signal_runs").select("id,status,stats,created_at").eq("filters->>mode", "apify").gte("created_at", dayAgo).order("created_at", { ascending: false }).limit(5);
+  // reuse a good result from the last day, or a run still in progress, so a repeat click is not charged again.
+  // A news-only result is not reused once the market map has businesses to read.
+  const reuse = ((recent ?? []) as Row[]).find((r) => (r.status === "done" && r.stats?.items?.length && (r.stats?.site_count || !businesses.length)) || (r.status === "running" && Date.now() - new Date(r.created_at).getTime() < 15 * 60_000));
+  if (reuse) return json({ run_id: reuse.id, reused: true });
+  const since = new Date(Date.now() - 3600_000).toISOString();
+  const { count } = await db.from("signal_runs").select("id", { count: "exact", head: true }).eq("created_by", userId).gte("created_at", since);
+  if ((count ?? 0) >= MAX_RUNS_PER_HOUR) throw new HttpError(429, "Too many searches in the last hour. Please wait a little.");
+  const notes: string[] = [];
+  const problems: unknown[] = [];
+  const start = async (name: string, source: "news" | "sites", input: unknown) => {
+    try { return await apifyRun(source, input); }
+    catch (e) { problems.push(e); notes.push(`${name}: ${e instanceof Error ? e.message : "could not start"}`); return null; }
+  };
+  const newsRun = await start("News", "news", apifyNewsInput());
+  const sitesRun = businesses.length ? await start("Websites", "sites", apifySiteInput(businesses.map((b) => b.domain))) : null;
+  if (!businesses.length) notes.push("Run the FMCG market map to include businesses' own posts.");
+  if (!newsRun && !sitesRun) throw problems[0] ?? new HttpError(502, "Apify could not start.");
+  const { data: run, error } = await db.from("signal_runs").insert({ prompt: "Apify: slow-growth news, business websites and their public posts", filters: { mode: "apify" }, created_by: userId, status: "running", stats: { stage: sitesRun ? "sites" : "posts", news_run: newsRun, sites_run: sitesRun, businesses, sites: [], notes } }).select("id").single();
+  if (error) throw new HttpError(500, error.message);
+  return json({ run_id: run.id });
+}
+
+async function apifyCheckAction(db: any, body: Row) {
+  const id = String(body.run_id ?? "");
+  const { data: run } = await db.from("signal_runs").select("id,status,stats,error,filters,created_at").eq("id", id).maybeSingle();
+  if (!run || run.filters?.mode !== "apify") throw new HttpError(404, "Apify search not found.");
+  const stats = run.stats ?? {};
+  const running = () => json({ status: "running", items: [] });
+  if (run.status === "done") return json({ status: "done", items: stats.items ?? [], notes: stats.notes ?? [] });
+  if (run.status === "failed") return json({ status: "failed", items: [], error: run.error });
+  const fail = async (msg: string) => { await db.from("signal_runs").update({ status: "failed", error: msg }).eq("id", run.id); return json({ status: "failed", items: [], error: msg }); };
+  if (Date.now() - new Date(run.created_at).getTime() > 15 * 60_000) return await fail("Apify took too long. Please try Find Signals again.");
+
+  if (stats.stage === "sites") {
+    const state = await apifyState(stats.sites_run);
+    if (!APIFY_TERMINAL.includes(state.status)) return running();
+    // claim the next step so two checks at once cannot start the post searches twice
+    const { data: claimed } = await db.from("signal_runs").update({ stats: { ...stats, stage: "starting" } }).eq("id", run.id).eq("stats->>stage", "sites").select("id");
+    if (!claimed?.length) return running();
+    // if reading the results fails, hand the step back so the next check can try again
+    const siteItems = await apifyItems(state).catch(async (e) => { await db.from("signal_runs").update({ stats }).eq("id", run.id); throw e; });
+    const sites = mapApifySites(siteItems, stats.businesses ?? []);
+    const notes: string[] = [...(stats.notes ?? []), ...(state.status === "SUCCEEDED" ? [] : [`Website reading stopped early (${state.status}).`])];
+    const start = async (name: string, list: string[], source: "facebook" | "instagram", input: (l: string[]) => unknown) => {
+      if (!list.length) { notes.push(`No ${name} pages linked on these websites.`); return null; }
+      try { return await apifyRun(source, input(list.slice(0, APIFY_LIMITS.pages))); }
+      catch (e) { notes.push(`${name}: ${e instanceof Error ? e.message : "could not start"}`); return null; }
+    };
+    const fb = await start("Facebook", sites.map((s) => s.facebook).filter(Boolean) as string[], "facebook", apifyFacebookInput);
+    const ig = await start("Instagram", sites.map((s) => s.instagram).filter(Boolean) as string[], "instagram", apifyInstagramInput);
+    await db.from("signal_runs").update({ stats: { ...stats, stage: "posts", sites, fb_run: fb, ig_run: ig, notes } }).eq("id", run.id);
+    return running();
+  }
+
+  if (stats.stage === "posts") {
+    const news = stats.news_run ? await apifyState(stats.news_run) : null;
+    const fb = stats.fb_run ? await apifyState(stats.fb_run) : null;
+    const ig = stats.ig_run ? await apifyState(stats.ig_run) : null;
+    if ([news, fb, ig].some((s) => s && !APIFY_TERMINAL.includes(s.status))) return running();
+    const sites = stats.sites ?? [];
+    const posts = [
+      ...(fb ? mapApifyPosts("facebook", await apifyItems(fb), sites) : []),
+      ...(ig ? mapApifyPosts("instagram", await apifyItems(ig), sites) : []),
+    ];
+    const stories = news ? mapApifyNews(await apifyItems(news)) : [];
+    const items = rankApify(posts, sites, stories);
+    const notes = [...(stats.notes ?? []), `Found ${stories.length} slow-growth news items. Read ${sites.length} business websites and ${posts.length} recent posts.`];
+    // only the ranked five are kept
+    await db.from("signal_runs").update({ status: "done", stats: { stage: "done", items, notes, site_count: sites.length } }).eq("id", run.id);
+    return json({ status: "done", items, notes });
+  }
+  return running();
+}
+
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: corsHeaders });
   try {
@@ -848,6 +954,8 @@ serve(async (req) => {
       case "run_market_map": return await runMarketAction(db, user.id, body);
       // Status only. Nothing is ever sent to Apify, and the token is never returned.
       case "source_options": return json({ apify: apifyOption(Deno.env.get("APIFY_TOKEN")) });
+      case "apify_start": return await apifyStartAction(db, user.id);
+      case "apify_check": return await apifyCheckAction(db, body);
       case "label_intent": return await labelIntentAction(body);
       case "find_leads": return await findLeadsAction(db, user.id, body);
       case "lead_state": return await leadStateAction(db, user.id, body);

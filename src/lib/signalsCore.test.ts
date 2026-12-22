@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   dedupeItems, guardrailReason, isSafePublicUrl, htmlToText, mergeAndRank, parseFeed, pickCandidates, publisherTier, quoteInText, withinDays,
-  REGION_TIERS, apifyOption, cleanIntent, intentRules, leadRejection, isBusinessEmail, canContact, isExpired, retentionDate, consentRequestText, isPostUrl, parsePostHits, buildPostQueries, FMCG_CONFIG, FMCG_MARKET, skinTopicsIn as topicsIn, classifyBusiness, candidatesFrom, extractPublishedContacts, homeDomainOf, parseSearchResults, buildSearchRequest, robotsAllows, searchQueries, MARKET_CONFIG,
+  REGION_TIERS, APIFY_MAX_USD, apifyOption, facebookPageUrl, instagramUsername, mapApifyNews, mapApifyPosts, mapApifySites, pickApifyBusinesses, rankApify, salesHint, cleanIntent, intentRules, leadRejection, isBusinessEmail, canContact, isExpired, retentionDate, consentRequestText, isPostUrl, parsePostHits, buildPostQueries, FMCG_CONFIG, FMCG_MARKET, skinTopicsIn as topicsIn, classifyBusiness, candidatesFrom, extractPublishedContacts, homeDomainOf, parseSearchResults, buildSearchRequest, robotsAllows, searchQueries, MARKET_CONFIG,
   type FeedItem, type RawSignal,
 } from "../../supabase/functions/_shared/signals-core";
 
@@ -358,10 +358,77 @@ describe("intent labels", () => {
   });
 });
 
-describe("optional Apify source", () => {
-  it("stays off with or without a key", () => {
+describe("Apify source", () => {
+  const now = new Date("2026-12-22T00:00:00Z");
+  const biz = [
+    { domain: "far.in", name: "Far Foods", city: "Pune", places: [] },
+    { domain: "glow.in", name: "Glow Foods", city: "Mangaluru", places: ["mangaluru"] },
+  ];
+  const sites = mapApifySites([{ originalStartUrl: "https://glow.in/", domain: "glow.in", emails: ["info@glow.in", "someone@gmail.com"], phones: ["+91 824 000000"], facebooks: ["https://www.facebook.com/sharer/sharer.php?u=x", "https://facebook.com/glowclinic"], instagrams: ["https://instagram.com/p/abc", "https://instagram.com/Glow.Clinic/"] }], biz);
+  const glow = sites[1];
+
+  it("is on only when a key is added", () => {
     expect(apifyOption(undefined)).toEqual({ configured: false, enabled: false });
-    expect(apifyOption("  ")).toEqual({ configured: false, enabled: false });
-    expect(apifyOption("token")).toEqual({ configured: true, enabled: false });
+    expect(apifyOption("token")).toEqual({ configured: true, enabled: true });
+  });
+  it("sends a spending cap each scraper will accept", () => {
+    // minimums published by Apify for these scrapers
+    expect(APIFY_MAX_USD.sites).toBeGreaterThanOrEqual(0.5);
+    expect(APIFY_MAX_USD.news).toBeGreaterThanOrEqual(0.5);
+    expect(APIFY_MAX_USD.facebook).toBeGreaterThanOrEqual(0.0062);
+    expect(APIFY_MAX_USD.instagram).toBeGreaterThanOrEqual(0.005);
+  });
+  it("reads only business pages and business emails", () => {
+    expect(pickApifyBusinesses(biz)[0].domain).toBe("glow.in");
+    expect(glow.facebook).toBe("https://www.facebook.com/glowclinic");
+    expect(glow.instagram).toBe("glow.clinic");
+    expect(glow.emails).toEqual(["info@glow.in"]);
+    expect(facebookPageUrl("https://facebook.com/groups/123")).toBeNull();
+    expect(instagramUsername("https://instagram.com/reel/x")).toBeNull();
+  });
+  it("keeps post text only, without identity, patient stories or old posts", () => {
+    const posts = mapApifyPosts("instagram", [
+      { ownerUsername: "glow.clinic", url: "https://instagram.com/p/1", caption: "Flat 20% off this week, call 9876543210 @friend", timestamp: "2026-12-20T00:00:00Z", likesCount: 12, latestComments: [{ ownerUsername: "private", text: "hi" }] },
+      { ownerUsername: "glow.clinic", url: "https://instagram.com/p/2", caption: "Before and after: our patient's diet", timestamp: "2026-12-20T00:00:00Z" },
+      { ownerUsername: "glow.clinic", url: "https://instagram.com/p/3", caption: "Old news", timestamp: "2026-09-01T00:00:00Z" },
+      { ownerUsername: "stranger", url: "https://instagram.com/p/4", caption: "Unrelated" },
+    ], sites, now);
+    expect(posts).toHaveLength(1);
+    expect(posts[0].text).not.toMatch(/9876543210|@friend/);
+    expect(JSON.stringify(posts)).not.toContain("private");
+  });
+  it("returns at most five, two per business, with website contacts filling gaps", () => {
+    const mk = (n: number) => ({ platform: "facebook" as const, url: `https://facebook.com/x/${n}`, text: "Clearance sale on snacks", date: now.toISOString(), likes: n, comments: 0, business: "Glow Foods", domain: "glow.in", city: "Mangaluru" });
+    const top = rankApify([mk(1), mk(2), mk(3)], sites, [], now);
+    expect(top.filter((x) => x.domain === "glow.in")).toHaveLength(2);
+    expect(top.length).toBeLessThanOrEqual(5);
+    expect(rankApify([], sites, [], now).map((x) => x.platform)).toEqual(["web"]);
+  });
+
+  const page = (...organicResults: unknown[]) => [{ organicResults }];
+  const story = (n: number, title: string, description = "") => ({ title, description, url: `https://news${n}.example.com/a`, date: "2026-12-10" });
+
+  it("keeps FMCG slow-growth news and drops growth stories and other industries", () => {
+    const news = mapApifyNews(page(
+      story(1, "Dabur reports weak volume growth this quarter"),
+      story(2, "FMCG maker revenue up 15%", "Analysts had feared a slowdown."),
+      story(3, "Car sales fall in November"),
+      story(4, "Britannia results", "Sales growth slowed on muted rural demand."),
+      { title: "FMCG sales decline", url: "https://www.facebook.com/x/posts/1" },
+    ), now);
+    expect(news.map((x) => x.domain)).toEqual(["news1.example.com", "news4.example.com"]);
+  });
+  it("treats a post as a hint only when it shows one", () => {
+    expect(salesHint("Distributors wanted across Karnataka")).toBe("seeking distributors");
+    expect(salesHint("Happy Diwali from our family")).toBeNull();
+  });
+  it("gives news up to three of the five places, then posts, and lets either fill in", () => {
+    const news = mapApifyNews(page(...[1, 2, 3, 4, 5, 6].map((n) => story(n, `FMCG firm ${n} sales decline`))), now);
+    const posts = [1, 2].map((n) => ({ platform: "facebook" as const, url: `https://facebook.com/x/${n}`, text: "Flat 30% off", date: now.toISOString(), likes: 0, comments: 0, business: "Glow Foods", domain: "glow.in", city: "Mangaluru" }));
+    const mixed = rankApify(posts, sites, news, now);
+    expect(mixed.filter((x) => x.platform === "news")).toHaveLength(3);
+    expect(mixed.filter((x) => x.platform === "facebook")).toHaveLength(2);
+    expect(mixed.find((x) => x.platform === "facebook")?.detail).toMatch(/^Possible slow sales: discount push/);
+    expect(rankApify([], sites, news, now).filter((x) => x.platform === "news")).toHaveLength(5);
   });
 });
